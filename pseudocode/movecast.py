@@ -11,6 +11,7 @@ Cur_leader = map G -> Process
 max_delivered_gts = null
 freezed_objects = set(Object, Group, Time) # local time of freezing.
 MsgStatus = map M -> (NOOP, NORMAL)
+sent_migrate_messages = set(Object, Group, Time) # to avoid sending multiple migrate messages infinitely.
 
 # --- 1. MULTICASTING ---
 def multicast(m):
