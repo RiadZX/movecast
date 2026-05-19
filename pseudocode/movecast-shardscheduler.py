@@ -255,7 +255,7 @@ upon receiving NEWLEADER_ACK(b, cballot_j, clock_j, Phase_j, LocalTS_j, GlobalTS
 
     for (obj, g_dest, f_time) in list(FreezedObjects): # check committed messages and if the migration is already comitted
         for m in all_messages_seen_by_quorum:
-            if Phase[m] == COMMITTED and is_migrate(m) and m.obj == obj and time(LocalTS[m]) > f_time and g_0 == source_shard(obj):
+            if Phase[m] == COMMITTED and is_migrate(m) and m.obj == obj and time(LocalTS[m]) > f_time and g_0 != Cur_Owner(obj):
                     remove (obj, g_dest, f_time) from FreezedObjects
     # if one of the messages, seen by the latest ballot set is a NOOP then the message is a NOOP, otherwise it's normal.
     for m in all_messages_seen_by_quorum:
