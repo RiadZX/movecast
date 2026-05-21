@@ -1,11 +1,49 @@
 package main
 
+import (
+	"flag"
+	"fmt"
+	"time"
+)
+
 func main() {
+	procsFlag := flag.Int("procs", 3, "Number of processes per group")
+	groupsFlag := flag.Int("groups", 3, "Number of groups")
+	txnsFlag := flag.Int("txns", 3, "Number of multicast transactions to send")
+	outstandingFlag := flag.Int("outstanding", 10, "Number of concurrent in-flight transactions")
+	failureProbFlag := flag.Float64("failure_prob", 0.0, "Probability (0.0 to 1.0) of injecting a mock failure during commit delivery")
 
-	sim := NewSimulation(3, 3)
-	_ = sim.SendMulticast(101, []int32{0, 1}, "Txn_A: Transfer $100 from G0 to G1")
-	_ = sim.SendMulticast(102, []int32{1, 2}, "Txn_B: Sync Ledger Group 1 & 2")
-	_ = sim.SendMulticast(103, []int32{0, 1, 2}, "Txn_C: Global Audit Transaction")
+	flag.Parse()
 
-	sim.Run(5000)
+	fmt.Printf("--- White-Box Atomic Multicast Go Benchmark Runner ---\n")
+	fmt.Printf("Processes Per Group: %d\n", *procsFlag)
+	fmt.Printf("Groups Count:     %d\n", *groupsFlag)
+	fmt.Printf("Target Successes: %d\n", *txnsFlag)
+	fmt.Printf("Outstanding Win:  %d\n", *outstandingFlag)
+	fmt.Printf("Mock Failure Prob:   %.2f\n", *failureProbFlag)
+	fmt.Printf("------------------------------------------------------\n")
+
+	sim := NewSimulation(*procsFlag, *groupsFlag)
+	sim.ConfigureClient(101, *outstandingFlag, *txnsFlag)
+	sim.Network.MockFailureProb = *failureProbFlag
+
+	fmt.Printf("Starting concurrent actor loops and real-time execution...\n")
+	startTime := time.Now()
+
+	// Run starts actors and blocks until client completes target successes
+	deliveredCount := sim.Run()
+
+	elapsed := time.Since(startTime)
+
+	fmt.Printf("\n--- Benchmark Results ---\n")
+	fmt.Printf("Successful Txns:  %d / %d transactions\n", deliveredCount, *txnsFlag)
+	if sim.Client != nil {
+		fmt.Printf("Total Retries:    %d\n", sim.Client.RetryCount)
+	}
+	fmt.Printf("Elapsed Time:     %v\n", elapsed)
+	if elapsed.Seconds() > 0 {
+		throughput := float64(deliveredCount) / elapsed.Seconds()
+		fmt.Printf("Throughput:       %.2f tx/sec\n", throughput)
+	}
+	fmt.Printf("-------------------------\n")
 }

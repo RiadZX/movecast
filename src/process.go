@@ -1,15 +1,15 @@
 package main
 
-// NodeStatus represents follower or leader role
-type NodeStatus int
+// ProcessStatus represents follower or leader role
+type ProcessStatus int
 
 const (
-	FOLLOWER NodeStatus = iota
+	FOLLOWER ProcessStatus = iota
 	LEADER
 )
 
-func (ns NodeStatus) String() string {
-	switch ns {
+func (ps ProcessStatus) String() string {
+	switch ps {
 	case FOLLOWER:
 		return "FOLLOWER"
 	case LEADER:
@@ -19,21 +19,22 @@ func (ns NodeStatus) String() string {
 	}
 }
 
-// Node represents a process in a group implementing White-Box atomic multicast logic
-type Node struct {
+// Process represents a process in a group implementing White-Box atomic multicast logic
+type Process struct {
 	ID           int32
 	GroupID      int32
-	Status       NodeStatus
+	Status       ProcessStatus
 	Ballot       Pair
 	Clock        uint32
 	Messages     map[Pair]*AmcastMsg
 	CommittedGTS *PriorityQueue
 	PendingLTS   *PriorityQueue
 	Network      *Network
+	Inbox        chan Envelope
 }
 
-func NewNode(id int32, groupID int32, status NodeStatus, network *Network) *Node {
-	return &Node{
+func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network) *Process {
+	return &Process{
 		ID:           id,
 		GroupID:      groupID,
 		Status:       status,
@@ -43,67 +44,75 @@ func NewNode(id int32, groupID int32, status NodeStatus, network *Network) *Node
 		CommittedGTS: NewPriorityQueue(),
 		PendingLTS:   NewPriorityQueue(),
 		Network:      network,
+		Inbox:        make(chan Envelope, 100_000), // 100k messages in buffer max. this should probably be changed.
+	}
+}
+
+// Start runs the process's single-threaded actor loop processing incoming messages
+func (p *Process) Start() {
+	for env := range p.Inbox {
+		p.Dispatch(env)
 	}
 }
 
 // Dispatch incoming envelopes to their respective handlers
-func (n *Node) Dispatch(env Envelope) {
+func (p *Process) Dispatch(env Envelope) {
 	switch env.CmdType {
 	case MULTICAST:
-		n.handleMulticast(env.SenderID, env.Multicast)
+		p.handleMulticast(env.SenderID, env.Multicast)
 	case ACCEPT:
-		n.handleAccept(env.SenderID, env.Accept)
+		p.handleAccept(env.SenderID, env.Accept)
 	case ACCEPT_ACK:
-		n.handleAcceptAck(env.SenderID, env.AcceptAck)
+		p.handleAcceptAck(env.SenderID, env.AcceptAck)
 	case DELIVER:
-		n.handleDeliver(env.SenderID, env.Deliver)
+		p.handleDeliver(env.SenderID, env.Deliver)
 	}
 }
 
-func (n *Node) handleMulticast(senderID int32, msg Message) {
-	if n.Status != LEADER {
+func (p *Process) handleMulticast(senderID int32, msg Message) {
+	if p.Status != LEADER {
 		return
 	}
 
-	m, exists := n.Messages[msg.MID]
+	m, exists := p.Messages[msg.MID]
 	if !exists {
-		m = NewAmcastMsg(n.Network.GroupsCount(), msg)
-		m.LBallot[n.GroupID] = n.Ballot
-		n.Messages[msg.MID] = m
+		m = NewAmcastMsg(p.Network.GroupsCount(), msg)
+		m.LBallot[p.GroupID] = p.Ballot
+		p.Messages[msg.MID] = m
 	}
 
 	if m.Phase == START {
 		m.Phase = PROPOSED
-		n.Clock++
-		m.LTS[n.GroupID] = Pair{Time: n.Clock, ID: n.GroupID}
-		n.PendingLTS.Push(m, m.LTS[n.GroupID])
+		p.Clock++
+		m.LTS[p.GroupID] = Pair{Time: p.Clock, ID: p.GroupID}
+		p.PendingLTS.Push(m, m.LTS[p.GroupID])
 	}
 
 	acceptEnv := Envelope{
-		SenderID: n.ID,
+		SenderID: p.ID,
 		CmdType:  ACCEPT,
 		Accept: AcceptPayload{
 			MID:    msg.MID,
-			Grp:    n.GroupID,
-			Ballot: n.Ballot,
-			LTS:    m.LTS[n.GroupID],
+			Grp:    p.GroupID,
+			Ballot: p.Ballot,
+			LTS:    m.LTS[p.GroupID],
 			Msg:    msg,
 		},
 	}
-	n.Network.SendToDestGroups(n.ID, acceptEnv, msg.DestGroups)
+	p.Network.SendToDestGroups(p.ID, acceptEnv, msg.DestGroups)
 }
 
-func (n *Node) handleAccept(senderID int32, cmd AcceptPayload) {
-	m, exists := n.Messages[cmd.MID]
+func (p *Process) handleAccept(senderID int32, cmd AcceptPayload) {
+	m, exists := p.Messages[cmd.MID]
 	if !exists {
-		m = NewAmcastMsg(n.Network.GroupsCount(), cmd.Msg)
-		m.LBallot[n.GroupID] = n.Ballot
-		n.Messages[cmd.MID] = m
+		m = NewAmcastMsg(p.Network.GroupsCount(), cmd.Msg)
+		m.LBallot[p.GroupID] = p.Ballot
+		p.Messages[cmd.MID] = m
 	}
 
-	if (n.Status == LEADER || n.Status == FOLLOWER) &&
+	if (p.Status == LEADER || p.Status == FOLLOWER) &&
 		(m.LBallot[cmd.Grp].Less(cmd.Ballot) || m.LBallot[cmd.Grp].Equal(cmd.Ballot)) &&
-		!(cmd.Grp == n.GroupID && !n.Ballot.Equal(cmd.Ballot)) {
+		!(cmd.Grp == p.GroupID && !p.Ballot.Equal(cmd.Ballot)) {
 
 		if m.AcceptGroupCount[cmd.Grp] == 0 {
 			m.AcceptGroupCount[cmd.Grp] = 1
@@ -135,19 +144,19 @@ func (n *Node) handleAccept(senderID int32, cmd AcceptPayload) {
 			m.GTS = m.AcceptMaxLTS
 		}
 
-		if n.Clock < m.GTS.Time {
-			n.Clock = m.GTS.Time
+		if p.Clock < m.GTS.Time {
+			p.Clock = m.GTS.Time
 		}
 
 		ballots := make([]Pair, len(m.LBallot))
 		copy(ballots, m.LBallot)
 
 		ackEnv := Envelope{
-			SenderID: n.ID,
+			SenderID: p.ID,
 			CmdType:  ACCEPT_ACK,
 			AcceptAck: AcceptAckPayload{
 				MID:    cmd.MID,
-				Grp:    n.GroupID,
+				Grp:    p.GroupID,
 				Ballot: ballots,
 				GTS:    m.GTS,
 			},
@@ -156,14 +165,14 @@ func (n *Node) handleAccept(senderID int32, cmd AcceptPayload) {
 		for _, grp := range m.Msg.DestGroups {
 			leaderID := m.LBallot[grp].ID
 			if leaderID == -1 {
-				leaderID = n.Network.GetGroupLeader(grp)
+				leaderID = p.Network.GetGroupLeader(grp)
 			}
-			n.Network.SendToPeer(n.ID, ackEnv, leaderID)
+			p.Network.SendToPeer(p.ID, ackEnv, leaderID)
 		}
 	}
 }
 
-func (n *Node) resetAcceptAckCounters(m *AmcastMsg) {
+func (p *Process) resetAcceptAckCounters(m *AmcastMsg) {
 	m.AcceptAckTotalCount = 0
 	for i := range m.AcceptAckGroupReady {
 		m.AcceptAckGroupReady[i] = 0
@@ -172,12 +181,12 @@ func (n *Node) resetAcceptAckCounters(m *AmcastMsg) {
 	m.AcceptAckCounts = make(map[int32]bool)
 }
 
-func (n *Node) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
-	if n.Status != LEADER {
+func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
+	if p.Status != LEADER {
 		return
 	}
 
-	m, exists := n.Messages[cmd.MID]
+	m, exists := p.Messages[cmd.MID]
 	if !exists {
 		return
 	}
@@ -195,7 +204,7 @@ func (n *Node) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 	}
 
 	if updatedComponents > 0 {
-		n.resetAcceptAckCounters(m)
+		p.resetAcceptAckCounters(m)
 	}
 
 	if !m.AcceptAckCounts[senderID] {
@@ -203,8 +212,8 @@ func (n *Node) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 		m.AcceptAckGroupCount[cmd.Grp]++
 	}
 
-	nodeCountInGroup := n.Network.GetGroupNodeCount(cmd.Grp)
-	quorumSize := uint32(nodeCountInGroup/2 + 1)
+	processCountInGroup := p.Network.GetGroupProcessCount(cmd.Grp)
+	quorumSize := uint32(processCountInGroup/2 + 1)
 
 	if m.AcceptAckGroupCount[cmd.Grp] >= quorumSize {
 		if m.AcceptAckGroupReady[cmd.Grp] == 0 {
@@ -220,70 +229,82 @@ func (n *Node) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 	if m.Phase < COMMITTED {
 		if m.Phase < ACCEPTED {
 			m.GTS = cmd.GTS
-			if n.Clock < m.GTS.Time {
-				n.Clock = m.GTS.Time
+			if p.Clock < m.GTS.Time {
+				p.Clock = m.GTS.Time
 			}
 		}
 		m.Phase = COMMITTED
-		n.PendingLTS.Remove(m)
-		n.CommittedGTS.Push(m, m.GTS)
+		p.PendingLTS.Remove(m)
+		p.CommittedGTS.Push(m, m.GTS)
 	}
 
 	// Safety check barrier for delivery
 	tryNext := true
-	for tryNext && n.CommittedGTS.Size() > 0 {
+	for tryNext && p.CommittedGTS.Size() > 0 {
 		tryNext = false
-		iMsg := n.CommittedGTS.Peek()
+		iMsg := p.CommittedGTS.Peek()
 		if iMsg == nil {
 			break
 		}
 
 		if iMsg.Phase == COMMITTED && !iMsg.Delivered {
-			jMsg := n.PendingLTS.Peek()
-			if jMsg != nil && jMsg.LTS[n.GroupID].Less(iMsg.GTS) && jMsg.Phase != COMMITTED {
+			jMsg := p.PendingLTS.Peek()
+			if jMsg != nil && jMsg.LTS[p.GroupID].Less(iMsg.GTS) && jMsg.Phase != COMMITTED {
 				break // GTS Safety Barrier: wait for pending LTS to commit
 			}
 
-			n.CommittedGTS.Pop()
+			p.CommittedGTS.Pop()
 			tryNext = true
 
 			deliverEnv := Envelope{
-				SenderID: n.ID,
+				SenderID: p.ID,
 				CmdType:  DELIVER,
 				Deliver: DeliverPayload{
 					MID:    iMsg.Msg.MID,
-					Ballot: n.Ballot,
-					LTS:    iMsg.LTS[n.GroupID],
+					Ballot: p.Ballot,
+					LTS:    iMsg.LTS[p.GroupID],
 					GTS:    iMsg.GTS,
 				},
 			}
 
-			n.Network.SendToGroup(n.ID, deliverEnv, n.GroupID)
+			p.Network.SendToGroup(p.ID, deliverEnv, p.GroupID)
 
-			if iMsg.Msg.DestGroups[0] == n.GroupID {
-				n.Network.SendToClient(n.ID, deliverEnv, iMsg.Msg.MID.ID)
+			if iMsg.Msg.DestGroups[0] == p.GroupID {
+				if p.Network.ShouldMockFailure() {
+					errorEnv := Envelope{
+						SenderID: p.ID,
+						CmdType:  CLIENT_ERROR,
+						ClientError: ClientErrorPayload{
+							MID:    iMsg.Msg.MID,
+							Reason: "NOOP message - not executing due to migration. please try when migration is done.",
+						},
+					}
+					p.Network.SendToClient(p.ID, errorEnv, iMsg.Msg.MID.ID)
+				} else {
+					p.Network.SendToClient(p.ID, deliverEnv, iMsg.Msg.MID.ID)
+				}
 			}
 			iMsg.Delivered = true
 		}
 	}
 }
 
-func (n *Node) handleDeliver(senderID int32, cmd DeliverPayload) {
-	if (n.Status == FOLLOWER || n.Status == LEADER) &&
-		n.Ballot.Equal(cmd.Ballot) {
+func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
+	if (p.Status == FOLLOWER || p.Status == LEADER) &&
+		p.Ballot.Equal(cmd.Ballot) {
 
-		m, exists := n.Messages[cmd.MID]
+		m, exists := p.Messages[cmd.MID]
 		if !exists {
 			return
 		}
 
-		m.LTS[n.GroupID] = cmd.LTS
+		m.LTS[p.GroupID] = cmd.LTS
 		m.GTS = cmd.GTS
 		m.Phase = COMMITTED
 		m.Delivered = true
 
-		if n.Clock < m.GTS.Time {
-			n.Clock = m.GTS.Time
+		if p.Clock < m.GTS.Time {
+			p.Clock = m.GTS.Time
 		}
 	}
 }

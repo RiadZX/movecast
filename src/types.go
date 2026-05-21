@@ -42,7 +42,7 @@ type Message struct {
 	Value      Payload
 }
 
-// Group represents a cluster of nodes under a single group ID
+// Group represents a cluster of processes under a single group ID
 type Group struct {
 	ID      int32
 	Leader  int32
@@ -82,6 +82,7 @@ const (
 	ACCEPT
 	ACCEPT_ACK
 	DELIVER
+	CLIENT_ERROR
 )
 
 func (c CmdType) String() string {
@@ -94,6 +95,8 @@ func (c CmdType) String() string {
 		return "ACCEPT_ACK"
 	case DELIVER:
 		return "DELIVER"
+	case CLIENT_ERROR:
+		return "CLIENT_ERROR"
 	default:
 		return "UNKNOWN"
 	}
@@ -104,10 +107,11 @@ type Envelope struct {
 	SenderID int32
 	CmdType  CmdType
 
-	Multicast Message
-	Accept    AcceptPayload
-	AcceptAck AcceptAckPayload
-	Deliver   DeliverPayload
+	Multicast   Message
+	Accept      AcceptPayload
+	AcceptAck   AcceptAckPayload
+	Deliver     DeliverPayload
+	ClientError ClientErrorPayload
 }
 
 type AcceptPayload struct {
@@ -130,6 +134,11 @@ type DeliverPayload struct {
 	Ballot Pair
 	LTS    Pair
 	GTS    Pair
+}
+
+type ClientErrorPayload struct {
+	MID    Pair
+	Reason string
 }
 
 // AmcastMsg tracks local consensus state of a multicast message
