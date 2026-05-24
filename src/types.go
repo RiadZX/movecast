@@ -21,6 +21,10 @@ func (p Pair) Less(other Pair) bool {
 	return p.ID < other.ID
 }
 
+func (p Pair) LessOrEqual(other Pair) bool {
+	return p.Less(other) || p.Equal(other)
+}
+
 func (p Pair) Equal(other Pair) bool {
 	return p.Time == other.Time && p.ID == other.ID
 }
@@ -164,6 +168,11 @@ type AmcastMsg struct {
 }
 
 func NewAmcastMsg(groupsCount uint32, msg Message) *AmcastMsg {
+	// similarly to the C implemntation, we initialize the arrays with size groupsCount
+	// this doesnt mean we will be using all of them, but this is simply for indexing purposes
+	// for example if we have 10 groups, and only groups 1 and 5 participate
+	// this would allow us to index using [1] and [5]. rather than using a map or lookup in the array.
+	// this follows the c implementation.
 	m := &AmcastMsg{
 		Phase:               START,
 		LBallot:             make([]Pair, groupsCount),

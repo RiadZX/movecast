@@ -21,30 +21,30 @@ func (ps ProcessStatus) String() string {
 
 // Process represents a process in a group implementing White-Box atomic multicast logic
 type Process struct {
-	ID           int32
-	GroupID      int32
-	Status       ProcessStatus
-	Ballot       Pair
-	Clock        uint32
-	Messages     map[Pair]*AmcastMsg
-	CommittedGTS *PriorityQueue
-	PendingLTS   *PriorityQueue
-	Network      *Network
-	Inbox        chan Envelope
+	ID       int32
+	GroupID  int32
+	Status   ProcessStatus
+	Ballot   Pair
+	Clock    uint32
+	Messages map[Pair]*AmcastMsg
+	GlobalTS *PriorityQueue
+	LocalTS  *PriorityQueue
+	Network  *Network
+	Inbox    chan Envelope
 }
 
 func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network) *Process {
 	return &Process{
-		ID:           id,
-		GroupID:      groupID,
-		Status:       status,
-		Ballot:       Pair{Time: 1, ID: network.GetGroupLeader(groupID)}, // Ballot initialized to group leader's ballot
-		Clock:        0,
-		Messages:     make(map[Pair]*AmcastMsg),
-		CommittedGTS: NewPriorityQueue(),
-		PendingLTS:   NewPriorityQueue(),
-		Network:      network,
-		Inbox:        make(chan Envelope, 100_000), // 100k messages in buffer max. this should probably be changed.
+		ID:       id,
+		GroupID:  groupID,
+		Status:   status,
+		Ballot:   Pair{Time: 1, ID: network.GetGroupLeader(groupID)}, // Ballot initialized to group leader's ballot
+		Clock:    0,
+		Messages: make(map[Pair]*AmcastMsg),
+		GlobalTS: NewPriorityQueue(),
+		LocalTS:  NewPriorityQueue(),
+		Network:  network,
+		Inbox:    make(chan Envelope, 100_000), // 100k messages in buffer max. this should probably be changed.
 	}
 }
 
@@ -66,6 +66,8 @@ func (p *Process) Dispatch(env Envelope) {
 		p.handleAcceptAck(env.SenderID, env.AcceptAck)
 	case DELIVER:
 		p.handleDeliver(env.SenderID, env.Deliver)
+	default:
+		panic("unhandled default case")
 	}
 }
 
@@ -82,10 +84,10 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 	}
 
 	if m.Phase == START {
-		m.Phase = PROPOSED
 		p.Clock++
 		m.LTS[p.GroupID] = Pair{Time: p.Clock, ID: p.GroupID}
-		p.PendingLTS.Push(m, m.LTS[p.GroupID])
+		p.LocalTS.Push(m, m.LTS[p.GroupID])
+		m.Phase = PROPOSED
 	}
 
 	acceptEnv := Envelope{
@@ -99,9 +101,10 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 			Msg:    msg,
 		},
 	}
-	p.Network.SendToDestGroups(p.ID, acceptEnv, msg.DestGroups)
+	p.Network.SendToDestGroups(p.ID, acceptEnv, msg.DestGroups) // send the message to every process in every dest group.
 }
 
+// this is a simplified function, as it is done under assumption of no crashes.
 func (p *Process) handleAccept(senderID int32, cmd AcceptPayload) {
 	m, exists := p.Messages[cmd.MID]
 	if !exists {
@@ -111,7 +114,7 @@ func (p *Process) handleAccept(senderID int32, cmd AcceptPayload) {
 	}
 
 	if (p.Status == LEADER || p.Status == FOLLOWER) &&
-		(m.LBallot[cmd.Grp].Less(cmd.Ballot) || m.LBallot[cmd.Grp].Equal(cmd.Ballot)) &&
+		(m.LBallot[cmd.Grp].LessOrEqual(cmd.Ballot)) &&
 		!(cmd.Grp == p.GroupID && !p.Ballot.Equal(cmd.Ballot)) {
 
 		if m.AcceptGroupCount[cmd.Grp] == 0 {
@@ -234,26 +237,26 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 			}
 		}
 		m.Phase = COMMITTED
-		p.PendingLTS.Remove(m)
-		p.CommittedGTS.Push(m, m.GTS)
+		p.LocalTS.Remove(m)
+		p.GlobalTS.Push(m, m.GTS)
 	}
 
 	// Safety check barrier for delivery
 	tryNext := true
-	for tryNext && p.CommittedGTS.Size() > 0 {
+	for tryNext && p.GlobalTS.Size() > 0 {
 		tryNext = false
-		iMsg := p.CommittedGTS.Peek()
+		iMsg := p.GlobalTS.Peek()
 		if iMsg == nil {
 			break
 		}
 
 		if iMsg.Phase == COMMITTED && !iMsg.Delivered {
-			jMsg := p.PendingLTS.Peek()
+			jMsg := p.LocalTS.Peek()
 			if jMsg != nil && jMsg.LTS[p.GroupID].Less(iMsg.GTS) && jMsg.Phase != COMMITTED {
 				break // GTS Safety Barrier: wait for pending LTS to commit
 			}
 
-			p.CommittedGTS.Pop()
+			p.GlobalTS.Pop()
 			tryNext = true
 
 			deliverEnv := Envelope{
@@ -267,10 +270,12 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 				},
 			}
 
-			p.Network.SendToGroup(p.ID, deliverEnv, p.GroupID)
+			p.Network.SendToGroup(p.ID, deliverEnv, p.GroupID) // this is the normal deliver pseudocode in the whitebox paper. send to g_0
 
+			// this is sending responses back to the client. this matches the C implementation where we have outstanding transactions.
+			// we use this to also send errors to the client if any.
 			if iMsg.Msg.DestGroups[0] == p.GroupID {
-				if p.Network.ShouldMockFailure() {
+				if p.Network.ShouldMockFailure() { // this is right now just fake. it is to experiment with the behavior of client errors.
 					errorEnv := Envelope{
 						SenderID: p.ID,
 						CmdType:  CLIENT_ERROR,
@@ -281,7 +286,7 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 					}
 					p.Network.SendToClient(p.ID, errorEnv, iMsg.Msg.MID.ID)
 				} else {
-					p.Network.SendToClient(p.ID, deliverEnv, iMsg.Msg.MID.ID)
+					p.Network.SendToClient(p.ID, deliverEnv, iMsg.Msg.MID.ID) // this is the normal repsonse to the client.
 				}
 			}
 			iMsg.Delivered = true
@@ -298,13 +303,19 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 			return
 		}
 
+		m.Phase = COMMITTED
 		m.LTS[p.GroupID] = cmd.LTS
 		m.GTS = cmd.GTS
-		m.Phase = COMMITTED
-		m.Delivered = true
 
 		if p.Clock < m.GTS.Time {
 			p.Clock = m.GTS.Time
 		}
+
+		// deliver to the application
+		// this gets used in the C implementation to free up memory
+		// so at some point if there are memory issues, its probably
+		// due to delivered messages. this memory freeup is not yet implemented
+		// in this go implementation.
+		m.Delivered = true
 	}
 }

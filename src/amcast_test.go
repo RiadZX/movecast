@@ -173,8 +173,8 @@ func TestDeliveryOrderingSafetyBarrier(t *testing.T) {
 	p.handleMulticast(101, msg2)
 	m2 := p.Messages[msg2.MID]
 	m2.LTS[0] = Pair{Time: 15, ID: 0} // manually force LTS to 15 for barrier testing
-	p.PendingLTS.Remove(m2)
-	p.PendingLTS.Push(m2, m2.LTS[0]) // push with adjusted timestamp
+	p.LocalTS.Remove(m2)
+	p.LocalTS.Push(m2, m2.LTS[0]) // push with adjusted timestamp
 
 	// 2. Commit msg1 (MID Time=1) with GTS 20
 	msg1 := Message{
@@ -189,8 +189,8 @@ func TestDeliveryOrderingSafetyBarrier(t *testing.T) {
 
 	// Move msg1 to committed state manually
 	m1.Phase = COMMITTED
-	p.PendingLTS.Remove(m1)
-	p.CommittedGTS.Push(m1, m1.GTS)
+	p.LocalTS.Remove(m1)
+	p.GlobalTS.Push(m1, m1.GTS)
 
 	// Trigger ack delivery loop for msg1
 	ack1 := AcceptAckPayload{

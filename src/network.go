@@ -3,24 +3,29 @@ package main
 import (
 	"math/rand"
 	"sync"
+	"time"
 )
 
 // Network maintains the routing mesh, process membership, and communication channels
 type Network struct {
-	processes       []*Process
-	groups          []Group // Group ID -> Group details
-	Client          *Client
-	MockFailureProb float64
-	mu              sync.Mutex
+	processes         []*Process
+	groups            []Group // Group ID -> Group details
+	Client            *Client
+	MockFailureProb   float64
+	IntraGroupLatency time.Duration
+	InterGroupLatency time.Duration
+	mu                sync.Mutex
 }
 
 func NewNetwork(processesPerGroup int, groupsCount int) *Network {
 	clusterSize := processesPerGroup * groupsCount
 	net := &Network{
-		processes:       make([]*Process, clusterSize),
-		groups:          make([]Group, groupsCount),
-		Client:          nil,
-		MockFailureProb: 0.0,
+		processes:         make([]*Process, clusterSize),
+		groups:            make([]Group, groupsCount),
+		Client:            nil,
+		MockFailureProb:   0.0,
+		IntraGroupLatency: 0,
+		InterGroupLatency: 0,
 	}
 
 	// Configure groups and processes
@@ -73,9 +78,30 @@ func (n *Network) GetGroupLeader(grp int32) int32 {
 	return n.groups[grp].Leader
 }
 
+func (n *Network) getLatency(senderID int32, destID int32) time.Duration {
+	if senderID < 0 {
+		return n.InterGroupLatency
+	}
+	senderGrp := n.processes[senderID].GroupID
+	destGrp := n.processes[destID].GroupID
+	if senderGrp == destGrp {
+		return n.IntraGroupLatency
+	}
+	return n.InterGroupLatency
+}
+
 // Network transmission API
 func (n *Network) SendToPeer(senderID int32, env Envelope, destID int32) {
-	n.processes[destID].Inbox <- env
+	delay := n.getLatency(senderID, destID)
+	if delay > 0 {
+		time.AfterFunc(delay, func() {
+			n.processes[destID].Inbox <- env
+		})
+	} else {
+		go func() {
+			n.processes[destID].Inbox <- env
+		}()
+	}
 }
 
 func (n *Network) SendToGroup(senderID int32, env Envelope, groupID int32) {
@@ -91,11 +117,19 @@ func (n *Network) SendToDestGroups(senderID int32, env Envelope, destGroups []in
 }
 
 func (n *Network) SendToClient(senderID int32, env Envelope, clientID int32) {
-	go func() {
-		if n.Client != nil {
-			n.Client.Inbox <- env
-		}
-	}()
+	if n.InterGroupLatency > 0 {
+		time.AfterFunc(n.InterGroupLatency, func() {
+			if n.Client != nil {
+				n.Client.Inbox <- env
+			}
+		})
+	} else {
+		go func() {
+			if n.Client != nil {
+				n.Client.Inbox <- env
+			}
+		}()
+	}
 }
 
 // Multicast message from client to leaders of destination groups
@@ -108,8 +142,6 @@ func (n *Network) ClientMulticast(msg Message) {
 
 	for _, grp := range msg.DestGroups {
 		leader := n.groups[grp].Leader
-		go func(destProcessID int32) {
-			n.processes[destProcessID].Inbox <- env
-		}(leader)
+		n.SendToPeer(-msg.MID.ID, env, leader)
 	}
 }

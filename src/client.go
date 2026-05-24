@@ -53,7 +53,7 @@ func (c *Client) Start() {
 
 	// Actor loop
 	for env := range c.Inbox {
-		c.Dispatch(env)
+		c.Dispatch(env) // this is where we react to the messages and either retry or send a new message on success.
 		// Check if we are finished
 		if c.SuccessCount >= c.TargetSuccesses && len(c.PendingTxns) == 0 {
 			close(c.DoneChan)
