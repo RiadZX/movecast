@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math/rand"
 )
 
 type TxnState struct {
@@ -102,18 +103,33 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	c.RetryCount++
 
 	// Print alert
-	fmt.Printf("[Client] Transaction %v failed with CLIENT_ERROR: %s. Retrying with new ID...\n", payload.MID, payload.Reason)
+	fmt.Printf("[Client] Transaction %v failed with CLIENT_ERROR: %s. Retrying with updated owner mapping...\n", payload.MID, payload.Reason)
 
-	// Re-multicast transaction with a brand new ID to conform to Paxos rules
+	// Re-multicast transaction with a brand new ID and resolved destination groups
 	c.MsgIDCounter++
 	newMID := Pair{
 		Time: c.MsgIDCounter,
 		ID:   c.ID,
 	}
 
+	// Dynamically resolve destination groups using the global registry for the objects
+	destsMap := make(map[int32]bool)
+	for _, obj := range state.Msg.Objects {
+		owner := c.Network.Registry.GetOwner(obj)
+		if owner != -1 {
+			destsMap[owner] = true
+		}
+	}
+
+	var dests []int32
+	for grp := range destsMap {
+		dests = append(dests, grp)
+	}
+
 	retriedMsg := Message{
 		MID:        newMID,
-		DestGroups: state.Msg.DestGroups,
+		DestGroups: dests,
+		Objects:    state.Msg.Objects,
 		Value:      state.Msg.Value,
 	}
 
@@ -134,24 +150,83 @@ func (c *Client) SendNewMessage() {
 		ID:   c.ID,
 	}
 
-	// Select destination groups in a deterministic rotation pattern:
-	// (0, 1) -> (1, 2) -> (0, 1, 2)
-	var dests []int32
-	switch int(c.MsgIDCounter) % 3 {
-	case 0:
-		dests = []int32{0, 1}
-	case 1:
-		dests = []int32{1, 2}
-	case 2:
-		dests = []int32{0, 1, 2}
+	// 1. Inspect registry to dynamically cluster active database objects by their current owners
+	c.Network.Registry.mu.RLock()
+	ownerGroups := make(map[int32][]string)
+	var activeGroups []int32
+	for obj, owner := range c.Network.Registry.Owners {
+		// Filter out anchors; clients only touch dynamic DBObjects
+		if c.Network.Registry.Types[obj] == NORMAL_OBJECT {
+			ownerGroups[owner] = append(ownerGroups[owner], obj)
+		}
+	}
+	c.Network.Registry.mu.RUnlock()
+
+	for grp := range ownerGroups {
+		activeGroups = append(activeGroups, grp)
 	}
 
-	payloadVal := fmt.Sprintf("Txn_%d: Content transfer", c.MsgIDCounter)
+	var objects []string
+
+	// 2. Dynamically pick object sets matching local or cross-shard profiles
+	if len(activeGroups) > 0 {
+		// 60% chance of cross-shard transaction if at least 2 active groups exist
+		isCrossShard := rand.Float64() < 0.6 && len(activeGroups) >= 2
+		if isCrossShard {
+			// Cross-shard: select 2 random active groups (or 3 if cluster is larger)
+			numGroupsToTouch := 2
+			if len(activeGroups) >= 3 {
+				numGroupsToTouch = 3
+			}
+
+			perm := rand.Perm(len(activeGroups))
+			for i := 0; i < numGroupsToTouch; i++ {
+				grp := activeGroups[perm[i]]
+				grpObjs := ownerGroups[grp]
+				if len(grpObjs) > 0 {
+					// Pick a random object from this group
+					objects = append(objects, grpObjs[rand.Intn(len(grpObjs))])
+				}
+			}
+		} else {
+			// Local: select 1 random active group and pick 1 object. more doesn't really matter.
+			grp := activeGroups[rand.Intn(len(activeGroups))]
+			grpObjs := ownerGroups[grp]
+			if len(grpObjs) > 0 {
+				numObjs := 1
+				perm := rand.Perm(len(grpObjs))
+				for i := 0; i < numObjs; i++ {
+					objects = append(objects, grpObjs[perm[i]])
+				}
+			}
+		}
+	}
+
+	// Fallback guard to ensure a transaction always touches at least one object
+	if len(objects) == 0 {
+		objects = []string{"g0_obj0"}
+	}
+
+	// 3. Resolve destination groups
+	destsMap := make(map[int32]bool)
+	for _, obj := range objects {
+		owner := c.Network.Registry.GetOwner(obj)
+		if owner != -1 {
+			destsMap[owner] = true
+		}
+	}
+
+	var dests []int32
+	for grp := range destsMap {
+		dests = append(dests, grp)
+	}
+
+	payloadVal := fmt.Sprintf("Txn_%d: Read/Write objects %v", c.MsgIDCounter, objects)
 	msg := Message{
 		MID:        mid,
 		DestGroups: dests,
+		Objects:    objects,
 		Value: Payload{
-			Len: uint32(len(payloadVal)),
 			Val: payloadVal,
 		},
 	}

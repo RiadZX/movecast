@@ -1,5 +1,10 @@
 package main
 
+import (
+	"fmt"
+	"maps"
+)
+
 // ProcessStatus represents follower or leader role
 type ProcessStatus int
 
@@ -19,7 +24,7 @@ func (ps ProcessStatus) String() string {
 	}
 }
 
-// Process represents a process in a group implementing White-Box atomic multicast logic
+// Process represents a process in a group implementing White-Box atomic multicast logic with Movecast object migration
 type Process struct {
 	ID       int32
 	GroupID  int32
@@ -31,21 +36,55 @@ type Process struct {
 	LocalTS  *PriorityQueue
 	Network  *Network
 	Inbox    chan Envelope
+
+	// Movecast specific state:
+	LocalState          map[string]*DBObject    // ObjectID -> physical DBObject record
+	FreezedObjects      map[string]FrozenObject // ObjectID -> FrozenObject
+	SentMigrateMessages map[MigrateKey]bool     // Set of (ObjectID, FreezeTime) to prevent duplicate multicast dispatches
 }
 
 func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network) *Process {
 	return &Process{
-		ID:       id,
-		GroupID:  groupID,
-		Status:   status,
-		Ballot:   Pair{Time: 1, ID: network.GetGroupLeader(groupID)}, // Ballot initialized to group leader's ballot
-		Clock:    0,
-		Messages: make(map[Pair]*AmcastMsg),
-		GlobalTS: NewPriorityQueue(),
-		LocalTS:  NewPriorityQueue(),
-		Network:  network,
-		Inbox:    make(chan Envelope, 100_000), // 100k messages in buffer max. this should probably be changed.
+		ID:                  id,
+		GroupID:             groupID,
+		Status:              status,
+		Ballot:              Pair{Time: 1, ID: network.GetGroupLeader(groupID)}, // Ballot initialized to group leader's ballot
+		Clock:               0,
+		Messages:            make(map[Pair]*AmcastMsg),
+		GlobalTS:            NewPriorityQueue(),
+		LocalTS:             NewPriorityQueue(),
+		Network:             network,
+		Inbox:               make(chan Envelope, 100_000), // 100k messages in buffer max
+		LocalState:          make(map[string]*DBObject),
+		FreezedObjects:      make(map[string]FrozenObject),
+		SentMigrateMessages: make(map[MigrateKey]bool),
 	}
+}
+
+// Deterministic MainShard policy: Lowest Group ID among message destination groups, or PreferredShard if specified
+func (p *Process) MainShard(msg Message) int32 {
+	if msg.UsePreferredShard {
+		return msg.PreferredShard
+	}
+	if len(msg.DestGroups) == 0 {
+		return p.GroupID
+	}
+	lowest := msg.DestGroups[0]
+	for _, grp := range msg.DestGroups {
+		if grp < lowest {
+			lowest = grp
+		}
+	}
+	return lowest
+}
+
+// Deterministic ShouldMigrate policy: Always migrate if destination shard is different (excluding anchors)
+func (p *Process) ShouldMigrate(obj string, destShard int32) bool {
+	physicalRecord := p.LocalState[obj]
+	if physicalRecord != nil && physicalRecord.Type == ANCHOR_OBJECT {
+		return false
+	}
+	return destShard != p.GroupID
 }
 
 // Start runs the process's single-threaded actor loop processing incoming messages
@@ -88,45 +127,87 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 		m.LTS[p.GroupID] = Pair{Time: p.Clock, ID: p.GroupID}
 		p.LocalTS.Push(m, m.LTS[p.GroupID])
 		m.Phase = PROPOSED
+
+		// Movecast Addition: Determine if objects should be frozen
+		destShard := p.MainShard(msg)
+		if destShard != p.GroupID {
+			for _, obj := range msg.Objects {
+				physicalRecord := p.LocalState[obj]
+				// Only freeze objects we physically own, that are normal database objects, and are not already frozen
+				if physicalRecord != nil && physicalRecord.Type == NORMAL_OBJECT {
+					if _, alreadyFrozen := p.FreezedObjects[obj]; !alreadyFrozen {
+						if p.ShouldMigrate(obj, destShard) {
+							p.FreezedObjects[obj] = FrozenObject{
+								ObjectID:   obj,
+								DestShard:  destShard,
+								FreezeTime: p.Clock,
+							}
+							fmt.Printf("[Process %d, Group %d] FREEZING object %s for migration to Group %d (FreezeTime: %d)\n", p.ID, p.GroupID, obj, destShard, p.Clock)
+						}
+					}
+				}
+			}
+		}
+
+		// Movecast Addition: Convert to NOOP if touching any currently frozen object
+		hasFrozenObj := false
+		for _, obj := range msg.Objects {
+			if frozen, exists := p.FreezedObjects[obj]; exists {
+				// Only convert to NOOP if the object was frozen by a strictly preceding transaction
+				if frozen.FreezeTime < p.Clock {
+					hasFrozenObj = true
+					break
+				}
+			}
+		}
+
+		if hasFrozenObj || m.MsgStatus == NOOP {
+			m.MsgStatus = NOOP
+			fmt.Printf("[Process %d, Group %d] NOOP CONVERSION: Transaction %v converted to NOOP due to frozen objects or existing NOOP state.\n", p.ID, p.GroupID, msg.MID)
+		} else {
+			m.MsgStatus = NORMAL
+		}
 	}
 
+	// Copy freezed objects map to sync with followers safely using maps.Clone
 	acceptEnv := Envelope{
 		SenderID: p.ID,
 		CmdType:  ACCEPT,
 		Accept: AcceptPayload{
-			MID:    msg.MID,
-			Grp:    p.GroupID,
-			Ballot: p.Ballot,
-			LTS:    m.LTS[p.GroupID],
-			Msg:    msg,
+			MID:       msg.MID,
+			Grp:       p.GroupID,
+			Ballot:    p.Ballot,
+			LTS:       m.LTS[p.GroupID],
+			Msg:       msg,
+			MsgStatus: m.MsgStatus,
+			Freezed:   maps.Clone(p.FreezedObjects),
 		},
 	}
-	p.Network.SendToDestGroups(p.ID, acceptEnv, msg.DestGroups) // send the message to every process in every dest group.
+	p.Network.SendToDestGroups(p.ID, acceptEnv, msg.DestGroups) // send to every process in every dest group
 }
 
-// this is a simplified function, as it is done under assumption of no crashes.
-func (p *Process) handleAccept(senderID int32, cmd AcceptPayload) {
-	m, exists := p.Messages[cmd.MID]
+func (p *Process) handleAccept(senderID int32, payload AcceptPayload) {
+	m, exists := p.Messages[payload.MID]
 	if !exists {
-		m = NewAmcastMsg(p.Network.GroupsCount(), cmd.Msg)
+		m = NewAmcastMsg(p.Network.GroupsCount(), payload.Msg)
 		m.LBallot[p.GroupID] = p.Ballot
-		p.Messages[cmd.MID] = m
+		p.Messages[payload.MID] = m
 	}
 
 	if (p.Status == LEADER || p.Status == FOLLOWER) &&
-		(m.LBallot[cmd.Grp].LessOrEqual(cmd.Ballot)) &&
-		!(cmd.Grp == p.GroupID && !p.Ballot.Equal(cmd.Ballot)) {
+		(m.LBallot[payload.Grp].LessOrEqual(payload.Ballot)) &&
+		!(payload.Grp == p.GroupID && !p.Ballot.Equal(payload.Ballot)) {
 
-		if m.AcceptGroupCount[cmd.Grp] == 0 {
-			m.AcceptGroupCount[cmd.Grp] = 1
+		if m.AcceptGroupCount[payload.Grp] == 0 {
+			m.AcceptGroupCount[payload.Grp] = 1
 			m.AcceptTotalCount++
 		}
 
-		if m.AcceptMaxLTS.Less(cmd.LTS) {
-			m.AcceptMaxLTS = cmd.LTS
+		if m.AcceptMaxLTS.Less(payload.LTS) {
+			m.AcceptMaxLTS = payload.LTS
 		}
 
-		if m.Phase == ACCEPTED && cmd.LTS.Less(m.LTS[cmd.Grp]) {
+		if m.Phase == ACCEPTED && payload.LTS.Less(m.LTS[payload.Grp]) {
 			m.AcceptMaxLTS = DefaultPair
 			for _, grp := range m.Msg.DestGroups {
 				if m.AcceptMaxLTS.Less(m.LTS[grp]) {
@@ -135,8 +216,23 @@ func (p *Process) handleAccept(senderID int32, cmd AcceptPayload) {
 			}
 		}
 
-		m.LBallot[cmd.Grp] = cmd.Ballot
-		m.LTS[cmd.Grp] = cmd.LTS
+		m.LBallot[payload.Grp] = payload.Ballot
+		m.LTS[payload.Grp] = payload.LTS
+
+		// Movecast sync: Adopt leader's message status
+		if payload.MsgStatus == NOOP {
+			m.MsgStatus = NOOP
+		}
+
+		// Movecast sync: sync our leaders freeze set to ours using maps.Clone
+		if payload.Grp == p.GroupID {
+			p.FreezedObjects = maps.Clone(payload.Freezed)
+		}
+
+		// Speculatively advance clock to the max proposed time
+		if p.Clock < payload.LTS.Time {
+			p.Clock = payload.LTS.Time
+		}
 
 		if m.AcceptTotalCount != uint32(len(m.Msg.DestGroups)) {
 			return
@@ -158,10 +254,11 @@ func (p *Process) handleAccept(senderID int32, cmd AcceptPayload) {
 			SenderID: p.ID,
 			CmdType:  ACCEPT_ACK,
 			AcceptAck: AcceptAckPayload{
-				MID:    cmd.MID,
-				Grp:    p.GroupID,
-				Ballot: ballots,
-				GTS:    m.GTS,
+				MID:       payload.MID,
+				Grp:       p.GroupID,
+				Ballot:    ballots,
+				GTS:       m.GTS,
+				MsgStatus: m.MsgStatus,
 			},
 		}
 
@@ -263,19 +360,20 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 				SenderID: p.ID,
 				CmdType:  DELIVER,
 				Deliver: DeliverPayload{
-					MID:    iMsg.Msg.MID,
-					Ballot: p.Ballot,
-					LTS:    iMsg.LTS[p.GroupID],
-					GTS:    iMsg.GTS,
+					MID:       iMsg.Msg.MID,
+					Ballot:    p.Ballot,
+					LTS:       iMsg.LTS[p.GroupID],
+					GTS:       iMsg.GTS,
+					MsgStatus: iMsg.MsgStatus,
 				},
 			}
 
-			p.Network.SendToGroup(p.ID, deliverEnv, p.GroupID) // this is the normal deliver pseudocode in the whitebox paper. send to g_0
+			// Broadcast DELIVER to replica group
+			p.Network.SendToGroup(p.ID, deliverEnv, p.GroupID)
 
-			// this is sending responses back to the client. this matches the C implementation where we have outstanding transactions.
-			// we use this to also send errors to the client if any.
+			// Send client responses for coordinator group
 			if iMsg.Msg.DestGroups[0] == p.GroupID {
-				if p.Network.ShouldMockFailure() { // this is right now just fake. it is to experiment with the behavior of client errors.
+				if iMsg.MsgStatus == NOOP {
 					errorEnv := Envelope{
 						SenderID: p.ID,
 						CmdType:  CLIENT_ERROR,
@@ -286,9 +384,14 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 					}
 					p.Network.SendToClient(p.ID, errorEnv, iMsg.Msg.MID.ID)
 				} else {
-					p.Network.SendToClient(p.ID, deliverEnv, iMsg.Msg.MID.ID) // this is the normal repsonse to the client.
+					if iMsg.Msg.IsMigrate {
+						// Handled purely sequentially in handleDeliver
+					} else {
+						p.Network.SendToClient(p.ID, deliverEnv, iMsg.Msg.MID.ID)
+					}
 				}
 			}
+
 			iMsg.Delivered = true
 		}
 	}
@@ -307,15 +410,129 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 		m.LTS[p.GroupID] = cmd.LTS
 		m.GTS = cmd.GTS
 
+		// Movecast sync: Make NOOP status strictly sticky and one-way
+		if cmd.MsgStatus == NOOP || m.MsgStatus == NOOP {
+			m.MsgStatus = NOOP
+		} else {
+			m.MsgStatus = cmd.MsgStatus
+		}
+
 		if p.Clock < m.GTS.Time {
 			p.Clock = m.GTS.Time
 		}
 
-		// deliver to the application
-		// this gets used in the C implementation to free up memory
-		// so at some point if there are memory issues, its probably
-		// due to delivered messages. this memory freeup is not yet implemented
-		// in this go implementation.
 		m.Delivered = true
+
+		// this is the trigger for migration in the pseudocode.
+		// it is placed here rather than in a separate goroutine as
+		// logically, the condition can only trigger if some object has been delivered.
+		// so instead of some background goroutine polling, we check it after every delivery
+		// this might not be the best design choice, but for now for simulation purposes its fine.
+		for _, obj := range m.Msg.Objects {
+			p.migrationCheck(obj)
+		}
+
+		if m.MsgStatus == NOOP {
+			// Do not execute NOOP message
+			return
+		}
+
+		if m.Msg.IsMigrate {
+			p.applyMigration(m.Msg)
+		} else {
+			fmt.Printf("[Process %d, Group %d] DELIVERED normal transaction %v: %s (Objects: %v)\n", p.ID, p.GroupID, m.Msg.MID, m.Msg.Value.Val, m.Msg.Objects)
+		}
+
+	}
+}
+
+func (p *Process) migrationCheck(obj string) {
+	if p.Status != LEADER {
+		return
+	}
+
+	frozen, isFrozen := p.FreezedObjects[obj]
+	if !isFrozen {
+		return
+	}
+
+	// "if (obj, dest_shard, freeze_time) not in sent_migrate_messages"
+	key := MigrateKey{ObjectID: obj, FreezeTime: frozen.FreezeTime}
+	if p.SentMigrateMessages[key] {
+		return
+	}
+
+	// "if all messages related to obj with LocalTS <= freeze_time are Delivered:"
+	if p.arePrecedingMessagesDelivered(obj, frozen.FreezeTime) {
+		physicalRecord := p.LocalState[obj]
+		if physicalRecord == nil {
+			physicalRecord = NewDBObject(obj, fmt.Sprintf("Fallback payload for %s", obj), NORMAL_OBJECT)
+		}
+
+		fmt.Printf("[Process %d, Group %d] LIVENESS MET: Preceding txns for %s delivered. Multicasting MIGRATE to Group %d...\n", p.ID, p.GroupID, obj, frozen.DestShard)
+
+		p.Clock++
+		migMID := Pair{Time: p.Clock, ID: p.ID}
+		migMsg := Message{
+			MID:         migMID,
+			DestGroups:  []int32{p.GroupID, frozen.DestShard},
+			Objects:     []string{fmt.Sprintf("anchor_g%d", p.GroupID), fmt.Sprintf("anchor_g%d", frozen.DestShard)},
+			IsMigrate:   true,
+			MigrateObj:  obj,
+			MigrateData: physicalRecord,
+			SrcGroup:    p.GroupID,
+			DstGroup:    frozen.DestShard,
+			Value: Payload{
+				Val: "MIGRATE:" + obj,
+			},
+		}
+
+		// Send multicast
+		p.Network.ClientMulticast(migMsg)
+
+		// sent_migrate_messages.add((obj, dest_shard, freeze_time))
+		p.SentMigrateMessages[key] = true
+	}
+}
+
+func (p *Process) arePrecedingMessagesDelivered(obj string, freezeTime uint32) bool {
+	for _, m := range p.Messages { // this is bad, as it currently checks all messages ever in the history. this must be optimized at some point.
+
+		touches := false
+		for _, o := range m.Msg.Objects {
+			if o == obj {
+				touches = true
+				break
+			}
+		}
+
+		if touches {
+			lts := m.LTS[p.GroupID]
+			if lts.Time > 0 && lts.Time <= freezeTime {
+				if !m.Delivered {
+					return false
+				}
+			}
+		}
+
+	}
+	return true
+}
+
+func (p *Process) applyMigration(msg Message) {
+	// update global registry
+	p.Network.Registry.UpdateOwner(msg.MigrateObj, msg.DstGroup)
+
+	if p.GroupID == msg.SrcGroup {
+		// Physically remove object from local database
+		delete(p.LocalState, msg.MigrateObj)
+		// Remove from freezed objects (unfreeze!)
+		delete(p.FreezedObjects, msg.MigrateObj)
+		fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically deleted object %s. Object is now UNFROZEN.\n", p.ID, p.GroupID, msg.MigrateObj)
+	}
+
+	if p.GroupID == msg.DstGroup {
+		p.LocalState[msg.MigrateObj] = msg.MigrateData
+		fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically created object %s with payload: '%s'.\n", p.ID, p.GroupID, msg.MigrateObj, msg.MigrateData.Data)
 	}
 }

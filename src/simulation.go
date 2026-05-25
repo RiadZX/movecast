@@ -12,8 +12,8 @@ type Simulation struct {
 	actorsStarted bool
 }
 
-func NewSimulation(processesPerGroup, groupsCount int) *Simulation {
-	net := NewNetwork(processesPerGroup, groupsCount)
+func NewSimulation(processesPerGroup, groupsCount, objectsPerGroup int) *Simulation {
+	net := NewNetwork(processesPerGroup, groupsCount, objectsPerGroup)
 	sim := &Simulation{
 		Network:       net,
 		Client:        nil,

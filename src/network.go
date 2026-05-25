@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -14,10 +15,11 @@ type Network struct {
 	MockFailureProb   float64
 	IntraGroupLatency time.Duration
 	InterGroupLatency time.Duration
+	Registry          *ObjectRegistry
 	mu                sync.Mutex
 }
 
-func NewNetwork(processesPerGroup int, groupsCount int) *Network {
+func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Network {
 	clusterSize := processesPerGroup * groupsCount
 	net := &Network{
 		processes:         make([]*Process, clusterSize),
@@ -26,6 +28,7 @@ func NewNetwork(processesPerGroup int, groupsCount int) *Network {
 		MockFailureProb:   0.0,
 		IntraGroupLatency: 0,
 		InterGroupLatency: 0,
+		Registry:          NewObjectRegistry(),
 	}
 
 	// Configure groups and processes
@@ -47,6 +50,32 @@ func NewNetwork(processesPerGroup int, groupsCount int) *Network {
 
 			net.processes[processID] = NewProcess(processID, g, status, net)
 			processID++
+		}
+	}
+
+	// Initialize database objects and anchors
+	for g := int32(0); g < int32(groupsCount); g++ {
+		// Spawn persistent unfreezable anchor object for routing
+		anchorID := fmt.Sprintf("anchor_g%d", g)
+		anchorObj := NewDBObject(anchorID, fmt.Sprintf("Anchor object for group %d", g), ANCHOR_OBJECT)
+		net.Registry.Register(anchorID, g, ANCHOR_OBJECT)
+
+		// Spawn database objects
+		var groupObjs []*DBObject
+		for o := 0; o < objectsPerGroup; o++ {
+			objID := fmt.Sprintf("g%d_obj%d", g, o)
+			obj := NewDBObject(objID, fmt.Sprintf("Initial payload %s", objID), NORMAL_OBJECT)
+			groupObjs = append(groupObjs, obj)
+			net.Registry.Register(objID, g, NORMAL_OBJECT)
+		}
+
+		// Distribute physical objects to all processes in group g (local replica states)
+		for _, pid := range net.groups[g].Members {
+			p := net.processes[pid]
+			p.LocalState[anchorID] = anchorObj
+			for _, obj := range groupObjs {
+				p.LocalState[obj.ID] = obj
+			}
 		}
 	}
 
@@ -98,9 +127,7 @@ func (n *Network) SendToPeer(senderID int32, env Envelope, destID int32) {
 			n.processes[destID].Inbox <- env
 		})
 	} else {
-		go func() {
-			n.processes[destID].Inbox <- env
-		}()
+		n.processes[destID].Inbox <- env
 	}
 }
 

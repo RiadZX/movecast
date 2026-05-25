@@ -3,6 +3,7 @@ package main
 import (
 	"container/heap"
 	"fmt"
+	"sync"
 )
 
 // Pair represents a lexicographical tuple (Time, ID)
@@ -35,8 +36,114 @@ func (p Pair) String() string {
 
 // Payload represents message data
 type Payload struct {
-	Len uint32
 	Val string
+}
+
+type ObjectType int
+
+const (
+	NORMAL_OBJECT ObjectType = iota
+	ANCHOR_OBJECT
+)
+
+func (t ObjectType) String() string {
+	switch t {
+	case NORMAL_OBJECT:
+		return "NORMAL"
+	case ANCHOR_OBJECT:
+		return "ANCHOR"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+type MsgStatus int
+
+const (
+	NORMAL MsgStatus = iota
+	NOOP
+)
+
+func (s MsgStatus) String() string {
+	switch s {
+	case NORMAL:
+		return "NORMAL"
+	case NOOP:
+		return "NOOP"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// DBObject represents a physical database object record (physical state storage)
+type DBObject struct {
+	ID   string
+	Data string
+	Type ObjectType
+}
+
+func NewDBObject(id string, data string, objType ObjectType) *DBObject {
+	return &DBObject{
+		ID:   id,
+		Data: data,
+		Type: objType,
+	}
+}
+
+// ObjectRegistry maps object IDs to their current owning shard (location pointers only)
+type ObjectRegistry struct {
+	mu     sync.RWMutex
+	Owners map[string]int32
+	Types  map[string]ObjectType
+}
+
+func NewObjectRegistry() *ObjectRegistry {
+	return &ObjectRegistry{
+		Owners: make(map[string]int32),
+		Types:  make(map[string]ObjectType),
+	}
+}
+
+func (r *ObjectRegistry) GetOwner(obj string) int32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	owner, exists := r.Owners[obj]
+	if !exists {
+		return -1
+	}
+	return owner
+}
+
+func (r *ObjectRegistry) GetType(obj string) ObjectType {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.Types[obj]
+}
+
+func (r *ObjectRegistry) UpdateOwner(obj string, newGroup int32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Owners[obj] = newGroup
+}
+
+func (r *ObjectRegistry) Register(obj string, owner int32, objType ObjectType) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Owners[obj] = owner
+	r.Types[obj] = objType
+}
+
+// FrozenObject tracks an object's frozen status, target migration destination, and freezing clock
+type FrozenObject struct {
+	ObjectID   string
+	DestShard  int32
+	FreezeTime uint32
+}
+
+// MigrateKey uniquely tracks a specific object migration session to prevent duplicate multicasts
+type MigrateKey struct {
+	ObjectID   string
+	FreezeTime uint32
 }
 
 // Message is the atomic multicast transaction payload
@@ -44,6 +151,17 @@ type Message struct {
 	MID        Pair
 	DestGroups []int32
 	Value      Payload
+
+	// Movecast Additions:
+	Objects     []string  // Objects accessed by this transaction
+	IsMigrate   bool      // True if this is an internal leader-initiated migration transaction
+	MigrateObj  string    // Object ID being migrated
+	MigrateData *DBObject // The actual physical DBObject record carried in this message
+	SrcGroup    int32     // Source group of migration
+	DstGroup    int32     // Destination group of migration
+
+	UsePreferredShard bool
+	PreferredShard    int32
 }
 
 // Group represents a cluster of processes under a single group ID
@@ -124,6 +242,10 @@ type AcceptPayload struct {
 	Ballot Pair
 	LTS    Pair
 	Msg    Message
+
+	// Movecast Additions:
+	MsgStatus MsgStatus
+	Freezed   map[string]FrozenObject // Frozen objects map synchronized by the leader
 }
 
 type AcceptAckPayload struct {
@@ -131,6 +253,9 @@ type AcceptAckPayload struct {
 	Grp    int32
 	Ballot []Pair
 	GTS    Pair
+
+	// Movecast Additions:
+	MsgStatus MsgStatus
 }
 
 type DeliverPayload struct {
@@ -138,6 +263,9 @@ type DeliverPayload struct {
 	Ballot Pair
 	LTS    Pair
 	GTS    Pair
+
+	// Movecast Additions:
+	MsgStatus MsgStatus
 }
 
 type ClientErrorPayload struct {
@@ -154,6 +282,9 @@ type AmcastMsg struct {
 	Delivered bool
 	Msg       Message
 
+	// Movecast Additions:
+	MsgStatus MsgStatus
+
 	// Accept counters
 	AcceptTotalCount uint32
 	AcceptGroupCount []uint32
@@ -168,18 +299,18 @@ type AmcastMsg struct {
 }
 
 func NewAmcastMsg(groupsCount uint32, msg Message) *AmcastMsg {
-	// similarly to the C implemntation, we initialize the arrays with size groupsCount
-	// this doesnt mean we will be using all of them, but this is simply for indexing purposes
-	// for example if we have 10 groups, and only groups 1 and 5 participate
-	// this would allow us to index using [1] and [5]. rather than using a map or lookup in the array.
-	// this follows the c implementation.
+	lBallot := make([]Pair, groupsCount)
+	for i := range lBallot {
+		lBallot[i] = DefaultPair
+	}
 	m := &AmcastMsg{
 		Phase:               START,
-		LBallot:             make([]Pair, groupsCount),
+		LBallot:             lBallot,
 		LTS:                 make([]Pair, groupsCount),
 		GTS:                 DefaultPair,
 		Delivered:           false,
 		Msg:                 msg,
+		MsgStatus:           NORMAL, // Default status
 		AcceptGroupCount:    make([]uint32, groupsCount),
 		AcceptMaxLTS:        DefaultPair,
 		GroupsCount:         groupsCount,
