@@ -488,7 +488,7 @@ func (p *Process) migrationCheck(obj string) {
 		}
 
 		// Send multicast
-		p.Network.ClientMulticast(migMsg)
+		p.Network.Multicast(p.ID, migMsg)
 
 		// sent_migrate_messages.add((obj, dest_shard, freeze_time))
 		p.SentMigrateMessages[key] = true

@@ -205,6 +205,7 @@ const (
 	ACCEPT_ACK
 	DELIVER
 	CLIENT_ERROR
+	RETRY
 )
 
 func (c CmdType) String() string {
@@ -219,6 +220,8 @@ func (c CmdType) String() string {
 		return "DELIVER"
 	case CLIENT_ERROR:
 		return "CLIENT_ERROR"
+	case RETRY:
+		return "RETRY"
 	default:
 		return "UNKNOWN"
 	}

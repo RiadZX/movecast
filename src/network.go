@@ -143,6 +143,7 @@ func (n *Network) SendToDestGroups(senderID int32, env Envelope, destGroups []in
 	}
 }
 
+// client id is always -1.
 func (n *Network) SendToClient(senderID int32, env Envelope, clientID int32) {
 	if n.InterGroupLatency > 0 {
 		time.AfterFunc(n.InterGroupLatency, func() {
@@ -159,16 +160,16 @@ func (n *Network) SendToClient(senderID int32, env Envelope, clientID int32) {
 	}
 }
 
-// Multicast message from client to leaders of destination groups
-func (n *Network) ClientMulticast(msg Message) {
+// Multicast multicasts a transaction message from a sender (either -1 for client or process ID) to leaders of destination groups
+func (n *Network) Multicast(senderID int32, msg Message) {
 	env := Envelope{
-		SenderID:  -msg.MID.ID, // Client ID is negative to distinguish from process IDs
+		SenderID:  senderID,
 		CmdType:   MULTICAST,
 		Multicast: msg,
 	}
 
 	for _, grp := range msg.DestGroups {
 		leader := n.groups[grp].Leader
-		n.SendToPeer(-msg.MID.ID, env, leader)
+		n.SendToPeer(senderID, env, leader)
 	}
 }

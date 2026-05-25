@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math/rand"
+	"time"
 )
 
 type TxnState struct {
@@ -69,6 +70,8 @@ func (c *Client) Dispatch(env Envelope) {
 		c.HandleDeliver(env.Deliver)
 	case CLIENT_ERROR:
 		c.HandleClientError(env.ClientError)
+	case RETRY:
+		c.Network.Multicast(-1, env.Multicast)
 	default:
 		// Unknown client envelope, ignore
 	}
@@ -139,8 +142,24 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 		Retries: state.Retries + 1,
 	}
 
-	// Send to network
-	c.Network.ClientMulticast(retriedMsg)
+	// Exponential backoff: base (5ms) * 2^(retries), capped at 100ms
+	backoff := 5 * (1 << uint(state.Retries))
+	if backoff > 100 {
+		backoff = 100
+	}
+	// Add random jitter (0 to 9ms)
+	jitter := rand.Intn(10)
+	delay := time.Duration(backoff+jitter) * time.Millisecond
+
+	fmt.Printf("[Client] Scheduling retry for transaction %v in %v (Retry attempt %d)\n", newMID, delay, state.Retries+1)
+
+	// Send to network asynchronously after backoff delay
+	time.AfterFunc(delay, func() {
+		c.Inbox <- Envelope{
+			CmdType:   RETRY,
+			Multicast: retriedMsg,
+		}
+	})
 }
 
 func (c *Client) SendNewMessage() {
@@ -236,5 +255,5 @@ func (c *Client) SendNewMessage() {
 		Retries: 0,
 	}
 
-	c.Network.ClientMulticast(msg)
+	c.Network.Multicast(-1, msg)
 }
