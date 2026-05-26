@@ -34,6 +34,7 @@ func main() {
 			log.Fatal(err)
 		}
 		pprof.StartCPUProfile(f)
+		defer f.Close()
 		defer pprof.StopCPUProfile()
 	}
 
