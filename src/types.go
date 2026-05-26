@@ -4,8 +4,6 @@ import (
 	"container/heap"
 	"fmt"
 	"sync"
-
-	orderedmap "github.com/wk8/go-ordered-map/v2"
 )
 
 // Pair represents a lexicographical tuple (Time, ID)
@@ -95,21 +93,21 @@ func NewDBObject(id string, data string, objType ObjectType) *DBObject {
 // ObjectRegistry maps object IDs to their current owning shard (location pointers only)
 type ObjectRegistry struct {
 	mu     sync.RWMutex
-	Owners *orderedmap.OrderedMap[string, int32]
-	Types  *orderedmap.OrderedMap[string, ObjectType]
+	Owners map[string]int32
+	Types  map[string]ObjectType
 }
 
 func NewObjectRegistry() *ObjectRegistry {
 	return &ObjectRegistry{
-		Owners: orderedmap.New[string, int32](),
-		Types:  orderedmap.New[string, ObjectType](),
+		Owners: make(map[string]int32),
+		Types:  make(map[string]ObjectType),
 	}
 }
 
 func (r *ObjectRegistry) GetOwner(obj string) int32 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	owner, exists := r.Owners.Get(obj)
+	owner, exists := r.Owners[obj]
 	if !exists {
 		return -1
 	}
@@ -119,7 +117,7 @@ func (r *ObjectRegistry) GetOwner(obj string) int32 {
 func (r *ObjectRegistry) GetType(obj string) ObjectType {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	t, exists := r.Types.Get(obj)
+	t, exists := r.Types[obj]
 	if !exists {
 		return NORMAL_OBJECT
 	}
@@ -129,14 +127,14 @@ func (r *ObjectRegistry) GetType(obj string) ObjectType {
 func (r *ObjectRegistry) UpdateOwner(obj string, newGroup int32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Owners.Set(obj, newGroup)
+	r.Owners[obj] = newGroup
 }
 
 func (r *ObjectRegistry) Register(obj string, owner int32, objType ObjectType) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Owners.Set(obj, owner)
-	r.Types.Set(obj, objType)
+	r.Owners[obj] = owner
+	r.Types[obj] = objType
 }
 
 // FrozenObject tracks an object's frozen status, target migration destination, and freezing clock
@@ -152,12 +150,15 @@ type MigrateKey struct {
 	FreezeTime uint32
 }
 
-// ShardScheduler constants
-const (
-	CROSS_SHARD_PENALTY = 2
-	INTRA_SHARD_PENALTY = 1
-	WINDOW_SIZE         = 100
-)
+type AlignmentIncrement struct {
+	ObjectID string
+	GroupID  int32
+	Cost     int
+}
+
+type TxAlignmentDeltas struct {
+	Deltas []AlignmentIncrement
+}
 
 // SlidingWindow is a fixed-capacity circular buffer for tracking recent costs
 type SlidingWindow struct {
@@ -208,8 +209,7 @@ type Message struct {
 	SrcGroup    int32     // Source group of migration
 	DstGroup    int32     // Destination group of migration
 
-	UsePreferredShard bool
-	PreferredShard    int32
+	PreferredShard int32
 }
 
 // Group represents a cluster of processes under a single group ID

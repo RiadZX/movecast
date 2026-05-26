@@ -43,55 +43,43 @@ type Process struct {
 	SentMigrateMessages map[MigrateKey]bool     // Set of (ObjectID, FreezeTime) to prevent duplicate multicast dispatches
 
 	// ShardScheduler state:
-	CurrentLoad     int                      // Sliding window sum of recent transaction costs
-	RecentCosts     *SlidingWindow           // Circular buffer of recent per-transaction costs
-	AlignmentVector map[string]map[int32]int // Object -> (Group -> alignment score)
+	CurrentLoad          int                      // Sliding window sum of recent transaction costs
+	RecentCosts          *SlidingWindow           // Circular buffer of recent per-transaction costs
+	AlignmentVector      map[string]map[int32]int // Object -> (Group -> alignment score)
+	RecentAlignments     []*TxAlignmentDeltas
+	RecentAlignmentsHead int
+	RecentAlignmentsSize int
+	RecentAlignmentsCap  int
 }
 
 func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network) *Process {
 	return &Process{
-		ID:                  id,
-		GroupID:             groupID,
-		Status:              status,
-		Ballot:              Pair{Time: 1, ID: network.GetGroupLeader(groupID)}, // Ballot initialized to group leader's ballot
-		Clock:               0,
-		Messages:            make(map[Pair]*AmcastMsg),
-		GlobalTS:            NewPriorityQueue(),
-		LocalTS:             NewPriorityQueue(),
-		Network:             network,
-		Inbox:               make(chan Envelope, 100_000), // 100k messages in buffer max
-		LocalState:          make(map[string]*DBObject),
-		FreezedObjects:      make(map[string]FrozenObject),
-		SentMigrateMessages: make(map[MigrateKey]bool),
-		CurrentLoad:         0,
-		RecentCosts:         NewSlidingWindow(WINDOW_SIZE),
-		AlignmentVector:     make(map[string]map[int32]int),
+		ID:                   id,
+		GroupID:              groupID,
+		Status:               status,
+		Ballot:               Pair{Time: 1, ID: network.GetGroupLeader(groupID)}, // Ballot initialized to group leader's ballot
+		Clock:                0,
+		Messages:             make(map[Pair]*AmcastMsg),
+		GlobalTS:             NewPriorityQueue(),
+		LocalTS:              NewPriorityQueue(),
+		Network:              network,
+		Inbox:                make(chan Envelope, 100_000), // 100k messages in buffer max
+		LocalState:           make(map[string]*DBObject),
+		FreezedObjects:       make(map[string]FrozenObject),
+		SentMigrateMessages:  make(map[MigrateKey]bool),
+		CurrentLoad:          0,
+		RecentCosts:          NewSlidingWindow(network.WindowSize),
+		AlignmentVector:      make(map[string]map[int32]int),
+		RecentAlignments:     make([]*TxAlignmentDeltas, network.WindowSize),
+		RecentAlignmentsHead: 0,
+		RecentAlignmentsSize: 0,
+		RecentAlignmentsCap:  network.WindowSize,
 	}
 }
 
-// Deterministic MainShard policy: Shard with the lowest load among involved shards (msg.DestGroups), or PreferredShard if specified.
-// If loads are equal, it falls back to the lowest Group ID as a tie-breaker.
+// MainShard returns the client-specified preferred shard for this transaction.
 func (p *Process) MainShard(msg Message) int32 {
-	if msg.UsePreferredShard {
-		return msg.PreferredShard
-	}
-	if len(msg.DestGroups) == 0 {
-		return p.GroupID
-	}
-
-	bestShard := msg.DestGroups[0]
-	leaderID := p.Network.GetGroupLeader(bestShard)
-	bestLoad := p.Network.processes[leaderID].CurrentLoad
-
-	for _, grp := range msg.DestGroups {
-		lID := p.Network.GetGroupLeader(grp)
-		load := p.Network.processes[lID].CurrentLoad
-		if load < bestLoad || (load == bestLoad && grp < bestShard) {
-			bestLoad = load
-			bestShard = grp
-		}
-	}
-	return bestShard
+	return msg.PreferredShard
 }
 
 // ShouldMigrate uses the alignment vector to decide whether to migrate an object.
@@ -123,7 +111,7 @@ func (p *Process) ShouldMigrate(obj string, destShard int32) bool {
 	}
 
 	// Pseudocode: CROSS_SHARD_PENALTY * alignment_to_current < alignment_to_others
-	return CROSS_SHARD_PENALTY*alignmentToCurrent < alignmentToOthers
+	return p.Network.CrossShardPenalty*alignmentToCurrent < alignmentToOthers
 }
 
 // Start runs the process's single-threaded actor loop processing incoming messages
@@ -181,7 +169,9 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 								DestShard:  destShard,
 								FreezeTime: p.Clock,
 							}
-							fmt.Printf("[Process %d, Group %d] FREEZING object %s for migration to Group %d (FreezeTime: %d)\n", p.ID, p.GroupID, obj, destShard, p.Clock)
+							if p.Network.Verbose {
+								fmt.Printf("[Process %d, Group %d] FREEZING object %s for migration to Group %d (FreezeTime: %d)\n", p.ID, p.GroupID, obj, destShard, p.Clock)
+							}
 						}
 					}
 				}
@@ -202,7 +192,9 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 
 		if hasFrozenObj || m.MsgStatus == NOOP {
 			m.MsgStatus = NOOP
-			fmt.Printf("[Process %d, Group %d] NOOP CONVERSION: Transaction %v converted to NOOP due to frozen objects or existing NOOP state.\n", p.ID, p.GroupID, msg.MID)
+			if p.Network.Verbose {
+				fmt.Printf("[Process %d, Group %d] NOOP CONVERSION: Transaction %v converted to NOOP due to frozen objects or existing NOOP state.\n", p.ID, p.GroupID, msg.MID)
+			}
 		} else {
 			m.MsgStatus = NORMAL
 		}
@@ -485,7 +477,9 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 			p.applyMigration(m.Msg)
 		} else {
 			p.updateSchedulerState(m.Msg)
-			fmt.Printf("[Process %d, Group %d] DELIVERED normal transaction %v: %s (Objects: %v)\n", p.ID, p.GroupID, m.Msg.MID, m.Msg.Value.Val, m.Msg.Objects)
+			if p.Network.Verbose {
+				fmt.Printf("[Process %d, Group %d] DELIVERED normal transaction %v: %s (Objects: %v)\n", p.ID, p.GroupID, m.Msg.MID, m.Msg.Value.Val, m.Msg.Objects)
+			}
 		}
 
 	}
@@ -514,19 +508,22 @@ func (p *Process) migrationCheck(obj string) {
 			physicalRecord = NewDBObject(obj, fmt.Sprintf("Fallback payload for %s", obj), NORMAL_OBJECT)
 		}
 
-		fmt.Printf("[Process %d, Group %d] LIVENESS MET: Preceding txns for %s delivered. Multicasting MIGRATE to Group %d...\n", p.ID, p.GroupID, obj, frozen.DestShard)
+		if p.Network.Verbose {
+			fmt.Printf("[Process %d, Group %d] LIVENESS MET: Preceding txns for %s delivered. Multicasting MIGRATE to Group %d...\n", p.ID, p.GroupID, obj, frozen.DestShard)
+		}
 
 		p.Clock++
 		migMID := Pair{Time: p.Clock, ID: p.ID}
 		migMsg := Message{
-			MID:         migMID,
-			DestGroups:  []int32{p.GroupID, frozen.DestShard},
-			Objects:     []string{fmt.Sprintf("anchor_g%d", p.GroupID), fmt.Sprintf("anchor_g%d", frozen.DestShard)},
-			IsMigrate:   true,
-			MigrateObj:  obj,
-			MigrateData: physicalRecord,
-			SrcGroup:    p.GroupID,
-			DstGroup:    frozen.DestShard,
+			MID:            migMID,
+			DestGroups:     []int32{p.GroupID, frozen.DestShard},
+			Objects:        []string{fmt.Sprintf("anchor_g%d", p.GroupID), fmt.Sprintf("anchor_g%d", frozen.DestShard)},
+			IsMigrate:      true,
+			MigrateObj:     obj,
+			MigrateData:    physicalRecord,
+			SrcGroup:       p.GroupID,
+			DstGroup:       frozen.DestShard,
+			PreferredShard: frozen.DestShard,
 			Value: Payload{
 				Val: "MIGRATE:" + obj,
 			},
@@ -575,14 +572,21 @@ func (p *Process) applyMigration(msg Message) {
 		delete(p.FreezedObjects, msg.MigrateObj)
 		// Remove alignment vector entry (pseudocode line 188)
 		delete(p.AlignmentVector, msg.MigrateObj)
-		fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically deleted object %s. Object is now UNFROZEN.\n", p.ID, p.GroupID, msg.MigrateObj)
+		if p.Network.Verbose {
+			fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically deleted object %s. Object is now UNFROZEN.\n", p.ID, p.GroupID, msg.MigrateObj)
+		}
 	}
 
 	if p.GroupID == msg.DstGroup {
 		p.LocalState[msg.MigrateObj] = msg.MigrateData
 		// Initialize fresh alignment vector (pseudocode line 193)
 		p.AlignmentVector[msg.MigrateObj] = make(map[int32]int)
-		fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically created object %s with payload: '%s'.\n", p.ID, p.GroupID, msg.MigrateObj, msg.MigrateData.Data)
+		if p.Status == LEADER {
+			p.Network.IncrementMigrationCount()
+		}
+		if p.Network.Verbose {
+			fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically created object %s with payload: '%s'.\n", p.ID, p.GroupID, msg.MigrateObj, msg.MigrateData.Data)
+		}
 	}
 }
 
@@ -590,26 +594,75 @@ func (p *Process) applyMigration(msg Message) {
 // Maps to pseudocode lines 165-180.
 func (p *Process) updateSchedulerState(msg Message) {
 	isCrossShard := len(msg.DestGroups) > 1
-	cost := INTRA_SHARD_PENALTY
+	cost := p.Network.IntraShardPenalty
 	if isCrossShard {
-		cost = CROSS_SHARD_PENALTY
+		cost = p.Network.CrossShardPenalty
 	}
 
 	// Sliding window load tracking
-	evicted := p.RecentCosts.Push(cost)
-	p.CurrentLoad += cost - evicted
+	evictedCosts := p.RecentCosts.Push(cost)
+	p.CurrentLoad += cost - evictedCosts
+
+	// Pre-resolve owner groups for all objects in the transaction to avoid O(N^2) lock contention
+	objOwners := make(map[string]int32, len(msg.Objects))
+	for _, o := range msg.Objects {
+		objOwners[o] = p.Network.Registry.GetOwner(o)
+	}
+
+	var txDeltas []AlignmentIncrement
 
 	// Update alignment vectors for objects we own
 	for _, obj := range msg.Objects {
 		if p.LocalState[obj] != nil { // own_objs(m): only objects physically in our local state
-			for _, shard := range msg.DestGroups {
-				if shard != p.GroupID {
-					if p.AlignmentVector[obj] == nil {
-						p.AlignmentVector[obj] = make(map[int32]int)
+			// Own-group alignment increment
+			ownGrp := p.GroupID
+			if p.AlignmentVector[obj] == nil {
+				p.AlignmentVector[obj] = make(map[int32]int)
+			}
+			p.AlignmentVector[obj][ownGrp] += cost
+			txDeltas = append(txDeltas, AlignmentIncrement{ObjectID: obj, GroupID: ownGrp, Cost: cost})
+
+			// Co-occurrence with other objects in the transaction
+			for _, otherObj := range msg.Objects {
+				if otherObj != obj {
+					otherGrp := objOwners[otherObj]
+					if otherGrp != -1 {
+						p.AlignmentVector[obj][otherGrp] += cost
+						txDeltas = append(txDeltas, AlignmentIncrement{ObjectID: obj, GroupID: otherGrp, Cost: cost})
 					}
-					p.AlignmentVector[obj][shard] += cost
 				}
 			}
 		}
 	}
+
+	// Sliding window alignment decay
+	evictedAlignments := p.PushAlignmentDeltas(&TxAlignmentDeltas{Deltas: txDeltas})
+	if evictedAlignments != nil {
+		for _, delta := range evictedAlignments.Deltas {
+			if v, exists := p.AlignmentVector[delta.ObjectID]; exists {
+				v[delta.GroupID] -= delta.Cost
+				if v[delta.GroupID] <= 0 {
+					delete(v, delta.GroupID)
+				}
+				if len(v) == 0 {
+					delete(p.AlignmentVector, delta.ObjectID)
+				}
+			}
+		}
+	}
+}
+
+func (p *Process) PushAlignmentDeltas(val *TxAlignmentDeltas) *TxAlignmentDeltas {
+	if p.RecentAlignmentsCap == 0 {
+		return nil
+	}
+	var evicted *TxAlignmentDeltas
+	if p.RecentAlignmentsSize == p.RecentAlignmentsCap {
+		evicted = p.RecentAlignments[p.RecentAlignmentsHead]
+	} else {
+		p.RecentAlignmentsSize++
+	}
+	p.RecentAlignments[p.RecentAlignmentsHead] = val
+	p.RecentAlignmentsHead = (p.RecentAlignmentsHead + 1) % p.RecentAlignmentsCap
+	return evicted
 }

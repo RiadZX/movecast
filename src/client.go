@@ -8,8 +8,19 @@ import (
 )
 
 type TxnState struct {
-	Msg     Message
-	Retries int
+	Msg        Message
+	Retries    int
+	IsSleeping bool
+}
+
+func (c *Client) ActivePendingCount() int {
+	count := 0
+	for _, state := range c.PendingTxns {
+		if !state.IsSleeping {
+			count++
+		}
+	}
+	return count
 }
 
 type Client struct {
@@ -24,10 +35,13 @@ type Client struct {
 	PendingTxns     map[Pair]*TxnState
 	MsgIDCounter    uint32
 	DoneChan        chan struct{}
-	Rng             *rand.Rand // Local seeded RNG for deterministic workload generation
+	Rng             *rand.Rand // Local seeded RNG for backoff jitter
+	Workload        []WorkloadTxn
+	WorkloadIndex   int
+	ReadyRetries    []Message
 }
 
-func NewClient(id int32, network *Network, outstanding int, targetSuccesses int, seed int64) *Client {
+func NewClient(id int32, network *Network, outstanding int, targetSuccesses int, seed int64, workload []WorkloadTxn) *Client {
 	return &Client{
 		ID:              id,
 		Network:         network,
@@ -41,6 +55,9 @@ func NewClient(id int32, network *Network, outstanding int, targetSuccesses int,
 		MsgIDCounter:    0,
 		DoneChan:        make(chan struct{}),
 		Rng:             rand.New(rand.NewSource(seed)),
+		Workload:        workload,
+		WorkloadIndex:   0,
+		ReadyRetries:    make([]Message, 0),
 	}
 }
 
@@ -49,17 +66,11 @@ func (c *Client) Start() {
 	c.Network.RegisterClient(c)
 
 	// Send initial pipeline
-	for i := 0; i < c.Outstanding; i++ {
-		// Only send if we haven't already generated all transactions needed.
-		if len(c.PendingTxns)+c.SuccessCount < c.TargetSuccesses {
-			c.SendNewMessage()
-		}
-	}
+	c.Replenish()
 
 	// Actor loop
 	for env := range c.Inbox {
-		c.Dispatch(env) // this is where we react to the messages and either retry or send a new message on success.
-		// Check if we are finished
+		c.Dispatch(env)
 		if c.SuccessCount >= c.TargetSuccesses && len(c.PendingTxns) == 0 {
 			close(c.DoneChan)
 			break
@@ -74,7 +85,9 @@ func (c *Client) Dispatch(env Envelope) {
 	case CLIENT_ERROR:
 		c.HandleClientError(env.ClientError)
 	case RETRY:
-		c.Network.Multicast(-1, env.Multicast)
+		msg := env.Multicast
+		c.ReadyRetries = append(c.ReadyRetries, msg)
+		c.Replenish()
 	default:
 		// Unknown client envelope, ignore
 	}
@@ -83,17 +96,61 @@ func (c *Client) Dispatch(env Envelope) {
 func (c *Client) HandleDeliver(payload DeliverPayload) {
 	_, exists := c.PendingTxns[payload.MID]
 	if !exists {
-		// Duplicate or unknown delivery, ignore
 		return
 	}
 
-	// Transaction successfully delivered!
 	delete(c.PendingTxns, payload.MID)
 	c.SuccessCount++
 
-	// Keep pipeline full if we have more transactions to complete
-	if len(c.PendingTxns)+c.SuccessCount < c.TargetSuccesses {
-		c.SendNewMessage()
+	// Replenish the pipeline immediately upon delivery to maintain maximum concurrency
+	c.Replenish()
+}
+
+// resolveDestGroups queries the registry to resolve and sort the active owning shards of a set of objects
+func (c *Client) resolveDestGroups(objects []string) []int32 {
+	destsMap := make(map[int32]bool)
+	for _, obj := range objects {
+		owner := c.Network.Registry.GetOwner(obj)
+		if owner != -1 {
+			destsMap[owner] = true
+		}
+	}
+
+	var dests []int32
+	for grp := range destsMap {
+		dests = append(dests, grp)
+	}
+	sort.Slice(dests, func(i, j int) bool { return dests[i] < dests[j] })
+	return dests
+}
+
+// selectMainShard returns the shard with the lowest leader load among involved shards
+func (c *Client) selectMainShard(dests []int32) int32 {
+	if len(dests) == 0 {
+		return -1
+	}
+
+	bestShard := dests[0]
+	leaderID := c.Network.GetGroupLeader(bestShard)
+	bestLoad := c.Network.processes[leaderID].CurrentLoad
+
+	for _, grp := range dests {
+		lID := c.Network.GetGroupLeader(grp)
+		load := c.Network.processes[lID].CurrentLoad
+		if load < bestLoad || (load == bestLoad && grp < bestShard) {
+			bestLoad = load
+			bestShard = grp
+		}
+	}
+	return bestShard
+}
+
+// trackPendingTxn records the transaction state in c.PendingTxns
+func (c *Client) trackPendingTxn(mid Pair, msg Message, retries int, isSleeping bool) {
+	c.PendingTxns[mid] = &TxnState{
+		Msg:        msg,
+		Retries:    retries,
+		IsSleeping: isSleeping,
 	}
 }
 
@@ -108,56 +165,51 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	c.ErrorCount++
 	c.RetryCount++
 
-	// Print alert
-	fmt.Printf("[Client] Transaction %v failed with CLIENT_ERROR: %s. Retrying with updated owner mapping...\n", payload.MID, payload.Reason)
+	if c.Network.Verbose {
+		fmt.Printf("[Client] Transaction %v failed with CLIENT_ERROR: %s. Retrying with updated owner mapping...\n", payload.MID, payload.Reason)
+	}
 
-	// Re-multicast transaction with a brand new ID and resolved destination groups
+	// Re-multicast transaction with a brand new ID
 	c.MsgIDCounter++
 	newMID := Pair{
 		Time: c.MsgIDCounter,
 		ID:   c.ID,
 	}
 
-	// Dynamically resolve destination groups using the global registry for the objects
-	destsMap := make(map[int32]bool)
-	for _, obj := range state.Msg.Objects {
-		owner := c.Network.Registry.GetOwner(obj)
-		if owner != -1 {
-			destsMap[owner] = true
-		}
-	}
-
-	var dests []int32
-	for grp := range destsMap {
-		dests = append(dests, grp)
-	}
-	sort.Slice(dests, func(i, j int) bool { return dests[i] < dests[j] })
-
 	retriedMsg := Message{
 		MID:        newMID,
-		DestGroups: dests,
+		DestGroups: nil, // Will be resolved dynamically just-in-time when waking up!
 		Objects:    state.Msg.Objects,
 		Value:      state.Msg.Value,
 	}
 
-	// Track new state with incremented retry count
-	c.PendingTxns[newMID] = &TxnState{
-		Msg:     retriedMsg,
-		Retries: state.Retries + 1,
+	// Track the retried transaction as SLEEPING initially to free up the pipeline slot
+	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1, true)
+
+	// Immediately replenish the slot that was freed up by tracking this as sleeping!
+	c.Replenish()
+
+	// Dynamically scale backoff base to match expected migration time (approx 3 * InterGroupLatency)
+	baseBackoff := int(c.Network.InterGroupLatency/time.Millisecond) * 3
+	if baseBackoff < 5 {
+		baseBackoff = 5
 	}
 
-	// Exponential backoff: base (5ms) * 2^(retries), capped at 100ms
-	backoff := 5 * (1 << uint(state.Retries))
-	if backoff > 100 {
-		backoff = 100
+	backoff := baseBackoff * (1 << uint(state.Retries))
+	maxBackoff := baseBackoff * 2
+	if maxBackoff < 100 {
+		maxBackoff = 100
 	}
-	// Add random jitter (0 to 9ms)
+	if backoff > maxBackoff {
+		backoff = maxBackoff
+	}
 	jitter := c.Rng.Intn(10)
 	delay := time.Duration(backoff+jitter) * time.Millisecond
 
-	fmt.Printf("[Client] Scheduling retry for transaction %v in %v (Retry attempt %d)\n", newMID, delay, state.Retries+1)
+	if c.Network.Verbose {
+		fmt.Printf("[Client] Scheduling retry for transaction %v in %v (Retry attempt %d)\n", newMID, delay, state.Retries+1)
+	}
 
-	// Send to network asynchronously after backoff delay
 	time.AfterFunc(delay, func() {
 		c.Inbox <- Envelope{
 			CmdType:   RETRY,
@@ -166,105 +218,65 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	})
 }
 
-func (c *Client) SendNewMessage() {
-	c.MsgIDCounter++
-	mid := Pair{
-		Time: c.MsgIDCounter,
-		ID:   c.ID,
-	}
+// Replenish dispatches ready retries or new workload transactions to fill active pipeline slots up to c.Outstanding
+func (c *Client) Replenish() {
+	for c.ActivePendingCount() < c.Outstanding {
+		// 1. Prioritize retries that are ready to run
+		if len(c.ReadyRetries) > 0 {
+			msg := c.ReadyRetries[0]
+			c.ReadyRetries = c.ReadyRetries[1:]
 
-	// 1. Inspect registry to dynamically cluster active database objects by their current owners
-	c.Network.Registry.mu.RLock()
-	ownerGroups := make(map[int32][]string)
-	for pair := c.Network.Registry.Owners.Oldest(); pair != nil; pair = pair.Next() {
-		obj := pair.Key
-		owner := pair.Value
-		// Filter out anchors; clients only touch dynamic DBObjects
-		t, exists := c.Network.Registry.Types.Get(obj)
-		if exists && t == NORMAL_OBJECT {
-			ownerGroups[owner] = append(ownerGroups[owner], obj)
+			// Resolve the destination groups and main shard at the exact moment of sending/retrying
+			dests := c.resolveDestGroups(msg.Objects)
+			msg.DestGroups = dests
+			msg.PreferredShard = c.selectMainShard(dests)
+
+			// Update tracked pending txn so that they are consistent and marked as active
+			if state, exists := c.PendingTxns[msg.MID]; exists {
+				state.Msg = msg
+				state.IsSleeping = false // Woken up! Active in flight again!
+			}
+
+			c.Network.Multicast(-1, msg)
+			continue
 		}
-	}
-	c.Network.Registry.mu.RUnlock()
 
-	var activeGroups []int32
-	for grp := range ownerGroups {
-		activeGroups = append(activeGroups, grp)
-	}
+		// 2. Otherwise send a new workload transaction if we haven't hit the target successes yet
+		if c.ActivePendingCount()+c.SuccessCount < c.TargetSuccesses {
+			if c.WorkloadIndex >= len(c.Workload) {
+				break
+			}
+			txnIndex := c.WorkloadIndex
+			c.WorkloadIndex++
 
-	// Sort active groups for deterministic seed-based ordering (Go map iteration is random)
-	sort.Slice(activeGroups, func(i, j int) bool { return activeGroups[i] < activeGroups[j] })
-
-	var objects []string
-
-	// 2. Dynamically pick object sets matching local or cross-shard profiles
-	if len(activeGroups) > 0 {
-		// 60% chance of cross-shard transaction if at least 2 active groups exist
-		isCrossShard := c.Rng.Float64() < 0.6 && len(activeGroups) >= 2
-		if isCrossShard {
-			// Cross-shard: select 2 random active groups (or 3 if cluster is larger)
-			numGroupsToTouch := 2
-			if len(activeGroups) >= 3 {
-				numGroupsToTouch = 3
+			c.MsgIDCounter++
+			mid := Pair{
+				Time: c.MsgIDCounter,
+				ID:   c.ID,
 			}
 
-			perm := c.Rng.Perm(len(activeGroups))
-			for i := 0; i < numGroupsToTouch; i++ {
-				grp := activeGroups[perm[i]]
-				grpObjs := ownerGroups[grp]
-				if len(grpObjs) > 0 {
-					// Pick a random object from this group
-					objects = append(objects, grpObjs[c.Rng.Intn(len(grpObjs))])
-				}
+			workloadTxn := c.Workload[txnIndex]
+			objects := workloadTxn.Objects
+
+			dests := c.resolveDestGroups(objects)
+			mainShard := c.selectMainShard(dests)
+
+			payloadVal := fmt.Sprintf("Txn_%d: SUI transaction accessing %v", c.MsgIDCounter, objects)
+			msg := Message{
+				MID:            mid,
+				DestGroups:     dests,
+				Objects:        objects,
+				PreferredShard: mainShard,
+				Value: Payload{
+					Val: payloadVal,
+				},
 			}
+
+			c.trackPendingTxn(mid, msg, 0, false) // Mark as active (not sleeping)
+			c.Network.Multicast(-1, msg)
 		} else {
-			// Local: select 1 random active group and pick 1 object. more doesn't really matter.
-			grp := activeGroups[c.Rng.Intn(len(activeGroups))]
-			grpObjs := ownerGroups[grp]
-			if len(grpObjs) > 0 {
-				numObjs := 1
-				perm := c.Rng.Perm(len(grpObjs))
-				for i := 0; i < numObjs; i++ {
-					objects = append(objects, grpObjs[perm[i]])
-				}
-			}
+			// No workload and no ready retries, stop replenishing
+			break
 		}
 	}
-
-	// Fallback guard to ensure a transaction always touches at least one object
-	if len(objects) == 0 {
-		objects = []string{"g0_obj0"}
-	}
-
-	// 3. Resolve destination groups
-	destsMap := make(map[int32]bool)
-	for _, obj := range objects {
-		owner := c.Network.Registry.GetOwner(obj)
-		if owner != -1 {
-			destsMap[owner] = true
-		}
-	}
-
-	var dests []int32
-	for grp := range destsMap {
-		dests = append(dests, grp)
-	}
-	sort.Slice(dests, func(i, j int) bool { return dests[i] < dests[j] })
-
-	payloadVal := fmt.Sprintf("Txn_%d: Read/Write objects %v", c.MsgIDCounter, objects)
-	msg := Message{
-		MID:        mid,
-		DestGroups: dests,
-		Objects:    objects,
-		Value: Payload{
-			Val: payloadVal,
-		},
-	}
-
-	c.PendingTxns[mid] = &TxnState{
-		Msg:     msg,
-		Retries: 0,
-	}
-
-	c.Network.Multicast(-1, msg)
 }

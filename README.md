@@ -7,13 +7,15 @@
 
 ## todo
 
-- [ ] fix objects and message creation as that seems to be a massive bottleneck now.
+- [ ] stop experimenting and focus on the code correctness and performance.
 - [ ] optimize the migration related aspects
-- [ ] optimize the creation of messages and objects.
-- [ ] benchmark the application to check the performance and identify bottlenecks.
-- [ ] read from the sui dataset
+- [x] fix objects and message creation as that seems to be a massive bottleneck now.
+- [x] optimize the creation of messages and objects.
+- [x] benchmark the application to check the performance and identify bottlenecks.
+- [x] read from the sui dataset
+- [x] add more metrics
 
-- [ ] add more metrics
+
 - [ ] add a nice visualization in the CLI using something like bubbletea or termui. 
 - [ ] make it into a networking simulation rather than in memory
  

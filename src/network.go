@@ -17,6 +17,11 @@ type Network struct {
 	InterGroupLatency time.Duration
 	Registry          *ObjectRegistry
 	MovecastEnabled   bool // When false, disables ShardScheduler/migration (pure whitebox mode)
+	Verbose           bool // When false, disables high-frequency transaction logging
+	CrossShardPenalty int  // Dynamic cost penalty for cross-shard transactions
+	IntraShardPenalty int  // Dynamic cost penalty for intra-shard transactions
+	WindowSize        int  // Dynamic ShardScheduler sliding window size
+	MigrationCount    int  // Total successful object migrations tracked
 	mu                sync.Mutex
 }
 
@@ -31,6 +36,10 @@ func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Ne
 		InterGroupLatency: 0,
 		Registry:          NewObjectRegistry(),
 		MovecastEnabled:   true,
+		Verbose:           true,
+		CrossShardPenalty: 2,
+		IntraShardPenalty: 1,
+		WindowSize:        100,
 	}
 
 	// Configure groups and processes
@@ -55,28 +64,35 @@ func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Ne
 		}
 	}
 
-	// Initialize database objects and anchors
+	// Initialize persistent unfreezable anchor object for routing in each group shard
 	for g := int32(0); g < int32(groupsCount); g++ {
-		// Spawn persistent unfreezable anchor object for routing
 		anchorID := fmt.Sprintf("anchor_g%d", g)
 		anchorObj := NewDBObject(anchorID, fmt.Sprintf("Anchor object for group %d", g), ANCHOR_OBJECT)
 		net.Registry.Register(anchorID, g, ANCHOR_OBJECT)
 
-		// Spawn database objects
-		var groupObjs []*DBObject
-		for o := 0; o < objectsPerGroup; o++ {
-			objID := fmt.Sprintf("g%d_obj%d", g, o)
-			obj := NewDBObject(objID, fmt.Sprintf("Initial payload %s", objID), NORMAL_OBJECT)
-			groupObjs = append(groupObjs, obj)
-			net.Registry.Register(objID, g, NORMAL_OBJECT)
-		}
-
-		// Distribute physical objects to all processes in group g (local replica states)
+		// Distribute anchors to all processes in group g (local replica states)
 		for _, pid := range net.groups[g].Members {
 			p := net.processes[pid]
 			p.LocalState[anchorID] = anchorObj
-			for _, obj := range groupObjs {
-				p.LocalState[obj.ID] = obj
+		}
+	}
+
+	// Populate synthetic objects if requested (used for unit tests backward compatibility)
+	if objectsPerGroup > 0 {
+		for g := int32(0); g < int32(groupsCount); g++ {
+			var groupObjs []*DBObject
+			for o := 0; o < objectsPerGroup; o++ {
+				objID := fmt.Sprintf("g%d_obj%d", g, o)
+				obj := NewDBObject(objID, fmt.Sprintf("Initial payload %s", objID), NORMAL_OBJECT)
+				groupObjs = append(groupObjs, obj)
+				net.Registry.Register(objID, g, NORMAL_OBJECT)
+			}
+
+			for _, pid := range net.groups[g].Members {
+				p := net.processes[pid]
+				for _, obj := range groupObjs {
+					p.LocalState[obj.ID] = obj
+				}
 			}
 		}
 	}
@@ -86,6 +102,31 @@ func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Ne
 
 func (n *Network) RegisterClient(c *Client) {
 	n.Client = c
+}
+
+func (n *Network) IncrementMigrationCount() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.MigrationCount++
+}
+
+func (n *Network) GetMigrationCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.MigrationCount
+}
+
+func (n *Network) SetWindowSize(size int) {
+	n.WindowSize = size
+	for _, proc := range n.processes {
+		if proc != nil {
+			proc.RecentCosts = NewSlidingWindow(size)
+			proc.RecentAlignments = make([]*TxAlignmentDeltas, size)
+			proc.RecentAlignmentsHead = 0
+			proc.RecentAlignmentsSize = 0
+			proc.RecentAlignmentsCap = size
+		}
+	}
 }
 
 func (n *Network) ShouldMockFailure() bool {
@@ -164,24 +205,6 @@ func (n *Network) SendToClient(senderID int32, env Envelope, clientID int32) {
 
 // Multicast multicasts a transaction message from a sender (either -1 for client or process ID) to leaders of destination groups
 func (n *Network) Multicast(senderID int32, msg Message) {
-	// Centralized load-aware ShardScheduler main shard calculation
-	if !msg.UsePreferredShard && len(msg.DestGroups) > 0 {
-		bestShard := msg.DestGroups[0]
-		leaderID := n.GetGroupLeader(bestShard)
-		bestLoad := n.processes[leaderID].CurrentLoad
-
-		for _, grp := range msg.DestGroups {
-			lID := n.GetGroupLeader(grp)
-			load := n.processes[lID].CurrentLoad
-			if load < bestLoad || (load == bestLoad && grp < bestShard) {
-				bestLoad = load
-				bestShard = grp
-			}
-		}
-		msg.UsePreferredShard = true
-		msg.PreferredShard = bestShard
-	}
-
 	env := Envelope{
 		SenderID:  senderID,
 		CmdType:   MULTICAST,

@@ -36,9 +36,9 @@ func TestPairComparison(t *testing.T) {
 func TestPriorityQueue(t *testing.T) {
 	pq := NewPriorityQueue()
 
-	msg1 := NewAmcastMsg(2, Message{MID: Pair{Time: 1, ID: 1}})
-	msg2 := NewAmcastMsg(2, Message{MID: Pair{Time: 2, ID: 1}})
-	msg3 := NewAmcastMsg(2, Message{MID: Pair{Time: 3, ID: 1}})
+	msg1 := NewAmcastMsg(2, Message{MID: Pair{Time: 1, ID: 1}, PreferredShard: 0})
+	msg2 := NewAmcastMsg(2, Message{MID: Pair{Time: 2, ID: 1}, PreferredShard: 0})
+	msg3 := NewAmcastMsg(2, Message{MID: Pair{Time: 3, ID: 1}, PreferredShard: 0})
 
 	pq.Push(msg2, Pair{Time: 20, ID: 2})
 	pq.Push(msg1, Pair{Time: 10, ID: 1})
@@ -94,8 +94,9 @@ func TestSpeculativeClockAdvancement(t *testing.T) {
 		Ballot: Pair{Time: 1, ID: 0},
 		LTS:    Pair{Time: 25, ID: 0}, // Proposals time 25
 		Msg: Message{
-			MID:        Pair{Time: 1, ID: 101},
-			DestGroups: []int32{0},
+			MID:            Pair{Time: 1, ID: 101},
+			DestGroups:     []int32{0},
+			PreferredShard: 0,
 		},
 	}
 
@@ -114,10 +115,11 @@ func TestQuorumAckTransition(t *testing.T) {
 
 	// Setup a message in proposed state
 	msg := Message{
-		MID:        Pair{Time: 1, ID: 101},
-		DestGroups: []int32{0},
-		Objects:    []string{"g0_obj0"},
-		Value:      Payload{Val: "test"},
+		MID:            Pair{Time: 1, ID: 101},
+		DestGroups:     []int32{0},
+		Objects:        []string{"g0_obj0"},
+		PreferredShard: 0,
+		Value:          Payload{Val: "test"},
 	}
 	p.handleMulticast(101, msg)
 
@@ -166,10 +168,11 @@ func TestDeliveryOrderingSafetyBarrier(t *testing.T) {
 
 	// 1. Propose msg2 (MID Time=2) with LTS 15
 	msg2 := Message{
-		MID:        Pair{Time: 2, ID: 101},
-		DestGroups: []int32{0},
-		Objects:    []string{"g0_obj0"},
-		Value:      Payload{Val: "Tx2"},
+		MID:            Pair{Time: 2, ID: 101},
+		DestGroups:     []int32{0},
+		Objects:        []string{"g0_obj0"},
+		PreferredShard: 0,
+		Value:          Payload{Val: "Tx2"},
 	}
 	p.handleMulticast(101, msg2)
 	m2 := p.Messages[msg2.MID]
@@ -179,10 +182,11 @@ func TestDeliveryOrderingSafetyBarrier(t *testing.T) {
 
 	// 2. Commit msg1 (MID Time=1) with GTS 20
 	msg1 := Message{
-		MID:        Pair{Time: 1, ID: 101},
-		DestGroups: []int32{0},
-		Objects:    []string{"g0_obj1"},
-		Value:      Payload{Val: "Tx1"},
+		MID:            Pair{Time: 1, ID: 101},
+		DestGroups:     []int32{0},
+		Objects:        []string{"g0_obj1"},
+		PreferredShard: 0,
+		Value:          Payload{Val: "Tx1"},
 	}
 	p.handleMulticast(101, msg1)
 	m1 := p.Messages[msg1.MID]
@@ -245,10 +249,11 @@ func TestObjectFreezingAndNOOP(t *testing.T) {
 	// MainShard policy (lowest dest group index) will resolve MainShard = 1
 	// For Group 2 leader, destShard (1) != GroupID (2) -> Should Freeze g2_obj0!
 	msg := Message{
-		MID:        Pair{Time: 1, ID: 101},
-		DestGroups: []int32{1, 2},
-		Objects:    []string{"g1_obj0", "g2_obj0"},
-		Value:      Payload{Val: "Txn1"},
+		MID:            Pair{Time: 1, ID: 101},
+		DestGroups:     []int32{1, 2},
+		Objects:        []string{"g1_obj0", "g2_obj0"},
+		PreferredShard: 1,
+		Value:          Payload{Val: "Txn1"},
 	}
 
 	// Pre-seed alignment vector so ShouldMigrate triggers.
@@ -269,10 +274,11 @@ func TestObjectFreezingAndNOOP(t *testing.T) {
 
 	// Multicast a second transaction touching g2_obj0
 	msg2 := Message{
-		MID:        Pair{Time: 2, ID: 101},
-		DestGroups: []int32{2},
-		Objects:    []string{"g2_obj0"},
-		Value:      Payload{Val: "Txn2"},
+		MID:            Pair{Time: 2, ID: 101},
+		DestGroups:     []int32{2},
+		Objects:        []string{"g2_obj0"},
+		PreferredShard: 2,
+		Value:          Payload{Val: "Txn2"},
 	}
 
 	p2.handleMulticast(101, msg2)
@@ -295,10 +301,11 @@ func TestObjectMigrationCompletion(t *testing.T) {
 
 	// Setup a transaction triggering a freeze on g2_obj0
 	msg := Message{
-		MID:        Pair{Time: 1, ID: 101},
-		DestGroups: []int32{1, 2},
-		Objects:    []string{"g1_obj0", "g2_obj0"},
-		Value:      Payload{Val: "Txn1"},
+		MID:            Pair{Time: 1, ID: 101},
+		DestGroups:     []int32{1, 2},
+		Objects:        []string{"g1_obj0", "g2_obj0"},
+		PreferredShard: 1,
+		Value:          Payload{Val: "Txn1"},
 	}
 
 	// Pre-seed alignment vector so ShouldMigrate triggers on p2 for g2_obj0
@@ -480,10 +487,11 @@ func TestObjectReMigration(t *testing.T) {
 	// ==========================================
 
 	msg1 := Message{
-		MID:        Pair{Time: 1, ID: 101},
-		DestGroups: []int32{1, 2},
-		Objects:    []string{"g1_obj0", "g2_obj0"},
-		Value:      Payload{Val: "Txn1"},
+		MID:            Pair{Time: 1, ID: 101},
+		DestGroups:     []int32{1, 2},
+		Objects:        []string{"g1_obj0", "g2_obj0"},
+		PreferredShard: 1,
+		Value:          Payload{Val: "Txn1"},
 	}
 
 	// Pre-seed alignment vector so ShouldMigrate triggers on p2 for g2_obj0
@@ -616,10 +624,11 @@ func TestObjectReMigration(t *testing.T) {
 	// Since Group 1 now owns g2_obj0, p1 (Group 1 leader) receives the multicast.
 	// destShard = 2 != p1.GroupID (1) -> p1 freezes g2_obj0 and migrates to Group 2!
 	msg2 := Message{
-		MID:        Pair{Time: 3, ID: 102},
-		DestGroups: []int32{2},
-		Objects:    []string{"g2_obj0"},
-		Value:      Payload{Val: "Txn2"},
+		MID:            Pair{Time: 3, ID: 102},
+		DestGroups:     []int32{2},
+		Objects:        []string{"g2_obj0"},
+		PreferredShard: 2,
+		Value:          Payload{Val: "Txn2"},
 	}
 
 	// Pre-seed alignment vector so ShouldMigrate triggers on p1 for g2_obj0 (now owned by Group 1)
@@ -759,10 +768,11 @@ func TestObjectReMigration(t *testing.T) {
 
 	// Since Group 2 owns g2_obj0 again, p2 (Group 2 leader) receives the multicast.
 	msg3 := Message{
-		MID:        Pair{Time: 5, ID: 103},
-		DestGroups: []int32{1, 2},
-		Objects:    []string{"g1_obj0", "g2_obj0"},
-		Value:      Payload{Val: "Txn3"},
+		MID:            Pair{Time: 5, ID: 103},
+		DestGroups:     []int32{1, 2},
+		Objects:        []string{"g1_obj0", "g2_obj0"},
+		PreferredShard: 1,
+		Value:          Payload{Val: "Txn3"},
 	}
 
 	// Pre-seed alignment vector so ShouldMigrate triggers on p2 for re-migration of g2_obj0
@@ -833,5 +843,36 @@ func TestObjectReMigration(t *testing.T) {
 	}
 	if migAmcast3.Msg.MigrateObj != "g2_obj0" {
 		t.Errorf("Expected migrated object to be g2_obj0, got %s", migAmcast3.Msg.MigrateObj)
+	}
+}
+
+func TestClientMainShardLoadAwareRouting(t *testing.T) {
+	// Create network with 3 processes per group and 3 groups
+	net := NewNetwork(3, 3, 2)
+
+	// Pre-populate leader loads
+	// Leader of group 0 (process 0) has load 10
+	net.processes[0].CurrentLoad = 10
+	// Leader of group 1 (process 3) has load 5
+	net.processes[3].CurrentLoad = 5
+	// Leader of group 2 (process 6) has load 8
+	net.processes[6].CurrentLoad = 8
+
+	client := NewClient(101, net, 1, 1, 42, nil)
+
+	// Query client to resolve main shard among {0, 1, 2}
+	dests := []int32{0, 1, 2}
+	mainShard := client.selectMainShard(dests)
+
+	// Shard 1 has the lowest leader load (5 < 8 < 10)
+	if mainShard != 1 {
+		t.Errorf("Expected main shard to be 1 (load 5), got %d", mainShard)
+	}
+
+	// Tie-breaker check: equal loads, lowest group ID should win
+	net.processes[0].CurrentLoad = 5
+	mainShard2 := client.selectMainShard(dests)
+	if mainShard2 != 0 {
+		t.Errorf("Expected main shard to be 0 (tie-breaker lowest group ID), got %d", mainShard2)
 	}
 }
