@@ -41,6 +41,11 @@ type Process struct {
 	LocalState          map[string]*DBObject    // ObjectID -> physical DBObject record
 	FreezedObjects      map[string]FrozenObject // ObjectID -> FrozenObject
 	SentMigrateMessages map[MigrateKey]bool     // Set of (ObjectID, FreezeTime) to prevent duplicate multicast dispatches
+
+	// ShardScheduler state:
+	CurrentLoad     int                      // Sliding window sum of recent transaction costs
+	RecentCosts     *SlidingWindow           // Circular buffer of recent per-transaction costs
+	AlignmentVector map[string]map[int32]int // Object -> (Group -> alignment score)
 }
 
 func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network) *Process {
@@ -58,10 +63,14 @@ func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network)
 		LocalState:          make(map[string]*DBObject),
 		FreezedObjects:      make(map[string]FrozenObject),
 		SentMigrateMessages: make(map[MigrateKey]bool),
+		CurrentLoad:         0,
+		RecentCosts:         NewSlidingWindow(WINDOW_SIZE),
+		AlignmentVector:     make(map[string]map[int32]int),
 	}
 }
 
-// Deterministic MainShard policy: Lowest Group ID among message destination groups, or PreferredShard if specified
+// Deterministic MainShard policy: Shard with the lowest load among involved shards (msg.DestGroups), or PreferredShard if specified.
+// If loads are equal, it falls back to the lowest Group ID as a tie-breaker.
 func (p *Process) MainShard(msg Message) int32 {
 	if msg.UsePreferredShard {
 		return msg.PreferredShard
@@ -69,22 +78,52 @@ func (p *Process) MainShard(msg Message) int32 {
 	if len(msg.DestGroups) == 0 {
 		return p.GroupID
 	}
-	lowest := msg.DestGroups[0]
+
+	bestShard := msg.DestGroups[0]
+	leaderID := p.Network.GetGroupLeader(bestShard)
+	bestLoad := p.Network.processes[leaderID].CurrentLoad
+
 	for _, grp := range msg.DestGroups {
-		if grp < lowest {
-			lowest = grp
+		lID := p.Network.GetGroupLeader(grp)
+		load := p.Network.processes[lID].CurrentLoad
+		if load < bestLoad || (load == bestLoad && grp < bestShard) {
+			bestLoad = load
+			bestShard = grp
 		}
 	}
-	return lowest
+	return bestShard
 }
 
-// Deterministic ShouldMigrate policy: Always migrate if destination shard is different (excluding anchors)
+// ShouldMigrate uses the alignment vector to decide whether to migrate an object.
+// Migration triggers when cross-shard alignment exceeds same-shard alignment by the penalty ratio.
+// Returns false unconditionally when MovecastEnabled is false (pure whitebox mode).
 func (p *Process) ShouldMigrate(obj string, destShard int32) bool {
+	if !p.Network.MovecastEnabled {
+		return false
+	}
 	physicalRecord := p.LocalState[obj]
 	if physicalRecord != nil && physicalRecord.Type == ANCHOR_OBJECT {
 		return false
 	}
-	return destShard != p.GroupID
+	if destShard == p.GroupID {
+		return false // Can't migrate to self
+	}
+
+	v, exists := p.AlignmentVector[obj]
+	if !exists {
+		return false // No cross-shard history → no reason to migrate
+	}
+
+	alignmentToCurrent := v[p.GroupID]
+	alignmentToOthers := 0
+	for g, val := range v {
+		if g != p.GroupID {
+			alignmentToOthers += val
+		}
+	}
+
+	// Pseudocode: CROSS_SHARD_PENALTY * alignment_to_current < alignment_to_others
+	return CROSS_SHARD_PENALTY*alignmentToCurrent < alignmentToOthers
 }
 
 // Start runs the process's single-threaded actor loop processing incoming messages
@@ -224,9 +263,14 @@ func (p *Process) handleAccept(senderID int32, payload AcceptPayload) {
 			m.MsgStatus = NOOP
 		}
 
-		// Movecast sync: sync our leaders freeze set to ours using maps.Clone
+		// Movecast sync: sync our leaders freeze set to ours safely
 		if payload.Grp == p.GroupID {
-			p.FreezedObjects = maps.Clone(payload.Freezed)
+			p.FreezedObjects = make(map[string]FrozenObject)
+			for obj, frozen := range payload.Freezed {
+				if p.LocalState[obj] != nil {
+					p.FreezedObjects[obj] = frozen
+				}
+			}
 		}
 
 		// Speculatively advance clock to the max proposed time
@@ -440,6 +484,7 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 		if m.Msg.IsMigrate {
 			p.applyMigration(m.Msg)
 		} else {
+			p.updateSchedulerState(m.Msg)
 			fmt.Printf("[Process %d, Group %d] DELIVERED normal transaction %v: %s (Objects: %v)\n", p.ID, p.GroupID, m.Msg.MID, m.Msg.Value.Val, m.Msg.Objects)
 		}
 
@@ -528,11 +573,43 @@ func (p *Process) applyMigration(msg Message) {
 		delete(p.LocalState, msg.MigrateObj)
 		// Remove from freezed objects (unfreeze!)
 		delete(p.FreezedObjects, msg.MigrateObj)
+		// Remove alignment vector entry (pseudocode line 188)
+		delete(p.AlignmentVector, msg.MigrateObj)
 		fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically deleted object %s. Object is now UNFROZEN.\n", p.ID, p.GroupID, msg.MigrateObj)
 	}
 
 	if p.GroupID == msg.DstGroup {
 		p.LocalState[msg.MigrateObj] = msg.MigrateData
+		// Initialize fresh alignment vector (pseudocode line 193)
+		p.AlignmentVector[msg.MigrateObj] = make(map[int32]int)
 		fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically created object %s with payload: '%s'.\n", p.ID, p.GroupID, msg.MigrateObj, msg.MigrateData.Data)
+	}
+}
+
+// updateSchedulerState updates alignment vectors and load tracking after a normal transaction delivery.
+// Maps to pseudocode lines 165-180.
+func (p *Process) updateSchedulerState(msg Message) {
+	isCrossShard := len(msg.DestGroups) > 1
+	cost := INTRA_SHARD_PENALTY
+	if isCrossShard {
+		cost = CROSS_SHARD_PENALTY
+	}
+
+	// Sliding window load tracking
+	evicted := p.RecentCosts.Push(cost)
+	p.CurrentLoad += cost - evicted
+
+	// Update alignment vectors for objects we own
+	for _, obj := range msg.Objects {
+		if p.LocalState[obj] != nil { // own_objs(m): only objects physically in our local state
+			for _, shard := range msg.DestGroups {
+				if shard != p.GroupID {
+					if p.AlignmentVector[obj] == nil {
+						p.AlignmentVector[obj] = make(map[int32]int)
+					}
+					p.AlignmentVector[obj][shard] += cost
+				}
+			}
+		}
 	}
 }

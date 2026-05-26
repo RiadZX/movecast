@@ -4,6 +4,8 @@ import (
 	"container/heap"
 	"fmt"
 	"sync"
+
+	orderedmap "github.com/wk8/go-ordered-map/v2"
 )
 
 // Pair represents a lexicographical tuple (Time, ID)
@@ -93,21 +95,21 @@ func NewDBObject(id string, data string, objType ObjectType) *DBObject {
 // ObjectRegistry maps object IDs to their current owning shard (location pointers only)
 type ObjectRegistry struct {
 	mu     sync.RWMutex
-	Owners map[string]int32
-	Types  map[string]ObjectType
+	Owners *orderedmap.OrderedMap[string, int32]
+	Types  *orderedmap.OrderedMap[string, ObjectType]
 }
 
 func NewObjectRegistry() *ObjectRegistry {
 	return &ObjectRegistry{
-		Owners: make(map[string]int32),
-		Types:  make(map[string]ObjectType),
+		Owners: orderedmap.New[string, int32](),
+		Types:  orderedmap.New[string, ObjectType](),
 	}
 }
 
 func (r *ObjectRegistry) GetOwner(obj string) int32 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	owner, exists := r.Owners[obj]
+	owner, exists := r.Owners.Get(obj)
 	if !exists {
 		return -1
 	}
@@ -117,20 +119,24 @@ func (r *ObjectRegistry) GetOwner(obj string) int32 {
 func (r *ObjectRegistry) GetType(obj string) ObjectType {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.Types[obj]
+	t, exists := r.Types.Get(obj)
+	if !exists {
+		return NORMAL_OBJECT
+	}
+	return t
 }
 
 func (r *ObjectRegistry) UpdateOwner(obj string, newGroup int32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Owners[obj] = newGroup
+	r.Owners.Set(obj, newGroup)
 }
 
 func (r *ObjectRegistry) Register(obj string, owner int32, objType ObjectType) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Owners[obj] = owner
-	r.Types[obj] = objType
+	r.Owners.Set(obj, owner)
+	r.Types.Set(obj, objType)
 }
 
 // FrozenObject tracks an object's frozen status, target migration destination, and freezing clock
@@ -144,6 +150,48 @@ type FrozenObject struct {
 type MigrateKey struct {
 	ObjectID   string
 	FreezeTime uint32
+}
+
+// ShardScheduler constants
+const (
+	CROSS_SHARD_PENALTY = 2
+	INTRA_SHARD_PENALTY = 1
+	WINDOW_SIZE         = 100
+)
+
+// SlidingWindow is a fixed-capacity circular buffer for tracking recent costs
+type SlidingWindow struct {
+	data     []int
+	head     int
+	size     int
+	capacity int
+}
+
+func NewSlidingWindow(capacity int) *SlidingWindow {
+	return &SlidingWindow{
+		data:     make([]int, capacity),
+		head:     0,
+		size:     0,
+		capacity: capacity,
+	}
+}
+
+// Push adds a value to the window and returns the evicted value (0 if window was not full)
+func (sw *SlidingWindow) Push(val int) int {
+	evicted := 0
+	if sw.size == sw.capacity {
+		// Window is full — the slot at head holds the oldest value
+		evicted = sw.data[sw.head]
+	} else {
+		sw.size++
+	}
+	sw.data[sw.head] = val
+	sw.head = (sw.head + 1) % sw.capacity
+	return evicted
+}
+
+func (sw *SlidingWindow) Len() int {
+	return sw.size
 }
 
 // Message is the atomic multicast transaction payload

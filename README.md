@@ -5,6 +5,18 @@
     go run . -procs 3 -groups 3 -txns 100 -outstanding 10 -intra_latency 2 -inter_latency 15
 ```
 
+## todo
+
+- [ ] fix objects and message creation as that seems to be a massive bottleneck now.
+- [ ] optimize the migration related aspects
+- [ ] optimize the creation of messages and objects.
+- [ ] benchmark the application to check the performance and identify bottlenecks.
+- [ ] read from the sui dataset
+
+- [ ] add more metrics
+- [ ] add a nice visualization in the CLI using something like bubbletea or termui. 
+- [ ] make it into a networking simulation rather than in memory
+ 
 # Editing this README
 
 When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.

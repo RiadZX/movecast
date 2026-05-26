@@ -251,6 +251,11 @@ func TestObjectFreezingAndNOOP(t *testing.T) {
 		Value:      Payload{Val: "Txn1"},
 	}
 
+	// Pre-seed alignment vector so ShouldMigrate triggers.
+	// With the alignment-vector policy: CROSS_SHARD_PENALTY * V[self] < V[others]
+	// Setting V[g2_obj0][Group 1] = 10 with V[g2_obj0][Group 2] = 0 satisfies 2*0 < 10.
+	p2.AlignmentVector["g2_obj0"] = map[int32]int{1: 10}
+
 	p2.handleMulticast(101, msg)
 
 	// Verify that g2_obj0 is frozen on Group 2's leader
@@ -295,6 +300,9 @@ func TestObjectMigrationCompletion(t *testing.T) {
 		Objects:    []string{"g1_obj0", "g2_obj0"},
 		Value:      Payload{Val: "Txn1"},
 	}
+
+	// Pre-seed alignment vector so ShouldMigrate triggers on p2 for g2_obj0
+	p2.AlignmentVector["g2_obj0"] = map[int32]int{1: 10}
 
 	p2.handleMulticast(101, msg)
 	m := p2.Messages[msg.MID]
@@ -478,6 +486,9 @@ func TestObjectReMigration(t *testing.T) {
 		Value:      Payload{Val: "Txn1"},
 	}
 
+	// Pre-seed alignment vector so ShouldMigrate triggers on p2 for g2_obj0
+	p2.AlignmentVector["g2_obj0"] = map[int32]int{1: 10}
+
 	p2.handleMulticast(101, msg1)
 	m1 := p2.Messages[msg1.MID]
 	if m1 == nil {
@@ -610,6 +621,9 @@ func TestObjectReMigration(t *testing.T) {
 		Objects:    []string{"g2_obj0"},
 		Value:      Payload{Val: "Txn2"},
 	}
+
+	// Pre-seed alignment vector so ShouldMigrate triggers on p1 for g2_obj0 (now owned by Group 1)
+	p1.AlignmentVector["g2_obj0"] = map[int32]int{2: 10}
 
 	p1.handleMulticast(102, msg2)
 	m2 := p1.Messages[msg2.MID]
@@ -750,6 +764,9 @@ func TestObjectReMigration(t *testing.T) {
 		Objects:    []string{"g1_obj0", "g2_obj0"},
 		Value:      Payload{Val: "Txn3"},
 	}
+
+	// Pre-seed alignment vector so ShouldMigrate triggers on p2 for re-migration of g2_obj0
+	p2.AlignmentVector["g2_obj0"] = map[int32]int{1: 10}
 
 	p2.handleMulticast(103, msg3)
 	m3 := p2.Messages[msg3.MID]

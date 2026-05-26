@@ -16,6 +16,7 @@ type Network struct {
 	IntraGroupLatency time.Duration
 	InterGroupLatency time.Duration
 	Registry          *ObjectRegistry
+	MovecastEnabled   bool // When false, disables ShardScheduler/migration (pure whitebox mode)
 	mu                sync.Mutex
 }
 
@@ -29,6 +30,7 @@ func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Ne
 		IntraGroupLatency: 0,
 		InterGroupLatency: 0,
 		Registry:          NewObjectRegistry(),
+		MovecastEnabled:   true,
 	}
 
 	// Configure groups and processes
@@ -162,6 +164,24 @@ func (n *Network) SendToClient(senderID int32, env Envelope, clientID int32) {
 
 // Multicast multicasts a transaction message from a sender (either -1 for client or process ID) to leaders of destination groups
 func (n *Network) Multicast(senderID int32, msg Message) {
+	// Centralized load-aware ShardScheduler main shard calculation
+	if !msg.UsePreferredShard && len(msg.DestGroups) > 0 {
+		bestShard := msg.DestGroups[0]
+		leaderID := n.GetGroupLeader(bestShard)
+		bestLoad := n.processes[leaderID].CurrentLoad
+
+		for _, grp := range msg.DestGroups {
+			lID := n.GetGroupLeader(grp)
+			load := n.processes[lID].CurrentLoad
+			if load < bestLoad || (load == bestLoad && grp < bestShard) {
+				bestLoad = load
+				bestShard = grp
+			}
+		}
+		msg.UsePreferredShard = true
+		msg.PreferredShard = bestShard
+	}
+
 	env := Envelope{
 		SenderID:  senderID,
 		CmdType:   MULTICAST,

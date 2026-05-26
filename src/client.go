@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math/rand"
+	"sort"
 	"time"
 )
 
@@ -23,9 +24,10 @@ type Client struct {
 	PendingTxns     map[Pair]*TxnState
 	MsgIDCounter    uint32
 	DoneChan        chan struct{}
+	Rng             *rand.Rand // Local seeded RNG for deterministic workload generation
 }
 
-func NewClient(id int32, network *Network, outstanding int, targetSuccesses int) *Client {
+func NewClient(id int32, network *Network, outstanding int, targetSuccesses int, seed int64) *Client {
 	return &Client{
 		ID:              id,
 		Network:         network,
@@ -38,6 +40,7 @@ func NewClient(id int32, network *Network, outstanding int, targetSuccesses int)
 		PendingTxns:     make(map[Pair]*TxnState),
 		MsgIDCounter:    0,
 		DoneChan:        make(chan struct{}),
+		Rng:             rand.New(rand.NewSource(seed)),
 	}
 }
 
@@ -128,6 +131,7 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	for grp := range destsMap {
 		dests = append(dests, grp)
 	}
+	sort.Slice(dests, func(i, j int) bool { return dests[i] < dests[j] })
 
 	retriedMsg := Message{
 		MID:        newMID,
@@ -148,7 +152,7 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 		backoff = 100
 	}
 	// Add random jitter (0 to 9ms)
-	jitter := rand.Intn(10)
+	jitter := c.Rng.Intn(10)
 	delay := time.Duration(backoff+jitter) * time.Millisecond
 
 	fmt.Printf("[Client] Scheduling retry for transaction %v in %v (Retry attempt %d)\n", newMID, delay, state.Retries+1)
@@ -172,25 +176,31 @@ func (c *Client) SendNewMessage() {
 	// 1. Inspect registry to dynamically cluster active database objects by their current owners
 	c.Network.Registry.mu.RLock()
 	ownerGroups := make(map[int32][]string)
-	var activeGroups []int32
-	for obj, owner := range c.Network.Registry.Owners {
+	for pair := c.Network.Registry.Owners.Oldest(); pair != nil; pair = pair.Next() {
+		obj := pair.Key
+		owner := pair.Value
 		// Filter out anchors; clients only touch dynamic DBObjects
-		if c.Network.Registry.Types[obj] == NORMAL_OBJECT {
+		t, exists := c.Network.Registry.Types.Get(obj)
+		if exists && t == NORMAL_OBJECT {
 			ownerGroups[owner] = append(ownerGroups[owner], obj)
 		}
 	}
 	c.Network.Registry.mu.RUnlock()
 
+	var activeGroups []int32
 	for grp := range ownerGroups {
 		activeGroups = append(activeGroups, grp)
 	}
+
+	// Sort active groups for deterministic seed-based ordering (Go map iteration is random)
+	sort.Slice(activeGroups, func(i, j int) bool { return activeGroups[i] < activeGroups[j] })
 
 	var objects []string
 
 	// 2. Dynamically pick object sets matching local or cross-shard profiles
 	if len(activeGroups) > 0 {
 		// 60% chance of cross-shard transaction if at least 2 active groups exist
-		isCrossShard := rand.Float64() < 0.6 && len(activeGroups) >= 2
+		isCrossShard := c.Rng.Float64() < 0.6 && len(activeGroups) >= 2
 		if isCrossShard {
 			// Cross-shard: select 2 random active groups (or 3 if cluster is larger)
 			numGroupsToTouch := 2
@@ -198,22 +208,22 @@ func (c *Client) SendNewMessage() {
 				numGroupsToTouch = 3
 			}
 
-			perm := rand.Perm(len(activeGroups))
+			perm := c.Rng.Perm(len(activeGroups))
 			for i := 0; i < numGroupsToTouch; i++ {
 				grp := activeGroups[perm[i]]
 				grpObjs := ownerGroups[grp]
 				if len(grpObjs) > 0 {
 					// Pick a random object from this group
-					objects = append(objects, grpObjs[rand.Intn(len(grpObjs))])
+					objects = append(objects, grpObjs[c.Rng.Intn(len(grpObjs))])
 				}
 			}
 		} else {
 			// Local: select 1 random active group and pick 1 object. more doesn't really matter.
-			grp := activeGroups[rand.Intn(len(activeGroups))]
+			grp := activeGroups[c.Rng.Intn(len(activeGroups))]
 			grpObjs := ownerGroups[grp]
 			if len(grpObjs) > 0 {
 				numObjs := 1
-				perm := rand.Perm(len(grpObjs))
+				perm := c.Rng.Perm(len(grpObjs))
 				for i := 0; i < numObjs; i++ {
 					objects = append(objects, grpObjs[perm[i]])
 				}
@@ -239,6 +249,7 @@ func (c *Client) SendNewMessage() {
 	for grp := range destsMap {
 		dests = append(dests, grp)
 	}
+	sort.Slice(dests, func(i, j int) bool { return dests[i] < dests[j] })
 
 	payloadVal := fmt.Sprintf("Txn_%d: Read/Write objects %v", c.MsgIDCounter, objects)
 	msg := Message{
