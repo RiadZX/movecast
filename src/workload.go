@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
-	"math/rand"
 	"os"
 	"strings"
 	"unicode"
@@ -24,14 +23,12 @@ type WorkloadTxn struct {
 
 type WorkloadGenerator struct {
 	Config     WorkloadConfig
-	Rng        *rand.Rand
 	HomeShards map[string]int32 // Stable home shard mapping
 }
 
 func NewWorkloadGenerator(cfg WorkloadConfig) *WorkloadGenerator {
 	return &WorkloadGenerator{
 		Config:     cfg,
-		Rng:        rand.New(rand.NewSource(cfg.Seed)),
 		HomeShards: make(map[string]int32),
 	}
 }

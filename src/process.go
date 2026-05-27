@@ -43,9 +43,11 @@ type Process struct {
 	SentMigrateMessages map[MigrateKey]bool     // Set of (ObjectID, FreezeTime) to prevent duplicate multicast dispatches
 
 	// ShardScheduler state:
-	CurrentLoad          int                      // Sliding window sum of recent transaction costs
-	RecentCosts          *SlidingWindow           // Circular buffer of recent per-transaction costs
-	AlignmentVector      map[string]map[int32]int // Object -> (Group -> alignment score)
+	CurrentLoad     int                      // Sliding window sum of recent transaction costs
+	RecentCosts     *SlidingWindow           // Circular buffer of recent per-transaction costs
+	AlignmentVector map[string]map[int32]int // Object -> (Group ID -> alignment score)
+
+	// this is for the sliding window shardscheudler.
 	RecentAlignments     []*TxAlignmentDeltas
 	RecentAlignmentsHead int
 	RecentAlignmentsSize int
@@ -89,10 +91,14 @@ func (p *Process) ShouldMigrate(obj string, destShard int32) bool {
 	if !p.Network.MovecastEnabled {
 		return false
 	}
+
+	// anchor objects never migrate and are stuck in this shard.
 	physicalRecord := p.LocalState[obj]
 	if physicalRecord != nil && physicalRecord.Type == ANCHOR_OBJECT {
 		return false
 	}
+
+	// if we own this object already, then no need to migrate it to ourselves.
 	if destShard == p.GroupID {
 		return false // Can't migrate to self
 	}
@@ -102,8 +108,8 @@ func (p *Process) ShouldMigrate(obj string, destShard int32) bool {
 		return false // No cross-shard history → no reason to migrate
 	}
 
-	alignmentToCurrent := v[p.GroupID]
-	alignmentToOthers := 0
+	alignmentToCurrent := v[p.GroupID] // this is V_sh
+	alignmentToOthers := 0             // this is sum(V) - V_sh
 	for g, val := range v {
 		if g != p.GroupID {
 			alignmentToOthers += val
@@ -155,12 +161,14 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 		p.LocalTS.Push(m, m.LTS[p.GroupID])
 		m.Phase = PROPOSED
 
+		hasFrozenObj := false
+
 		// Movecast Addition: Determine if objects should be frozen
 		destShard := p.MainShard(msg)
 		if destShard != p.GroupID {
 			for _, obj := range msg.Objects {
 				physicalRecord := p.LocalState[obj]
-				// Only freeze objects we physically own, that are normal database objects, and are not already frozen
+				// Only freeze objects we physically own, that are normal objects, and are not already frozen
 				if physicalRecord != nil && physicalRecord.Type == NORMAL_OBJECT {
 					if _, alreadyFrozen := p.FreezedObjects[obj]; !alreadyFrozen {
 						if p.ShouldMigrate(obj, destShard) {
@@ -172,6 +180,7 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 							if p.Network.Verbose {
 								fmt.Printf("[Process %d, Group %d] FREEZING object %s for migration to Group %d (FreezeTime: %d)\n", p.ID, p.GroupID, obj, destShard, p.Clock)
 							}
+							hasFrozenObj = true
 						}
 					}
 				}
@@ -179,11 +188,9 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 		}
 
 		// Movecast Addition: Convert to NOOP if touching any currently frozen object
-		hasFrozenObj := false
-		for _, obj := range msg.Objects {
-			if frozen, exists := p.FreezedObjects[obj]; exists {
-				// Only convert to NOOP if the object was frozen by a strictly preceding transaction
-				if frozen.FreezeTime < p.Clock {
+		if !hasFrozenObj {
+			for _, obj := range msg.Objects {
+				if _, exists := p.FreezedObjects[obj]; exists {
 					hasFrozenObj = true
 					break
 				}
@@ -200,7 +207,6 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 		}
 	}
 
-	// Copy freezed objects map to sync with followers safely using maps.Clone
 	acceptEnv := Envelope{
 		SenderID: p.ID,
 		CmdType:  ACCEPT,
@@ -250,13 +256,15 @@ func (p *Process) handleAccept(senderID int32, payload AcceptPayload) {
 		m.LBallot[payload.Grp] = payload.Ballot
 		m.LTS[payload.Grp] = payload.LTS
 
-		// Movecast sync: Adopt leader's message status
-		if payload.MsgStatus == NOOP {
+		// Movecast: Adopt leader's message status
+		// This also does the "if any status is NOOP -> we do NOOP" from the pseudocode
+		// as it doesnt ever set it back to normal if it has been set to NOOP.
+		if p.Network.MovecastEnabled && payload.MsgStatus == NOOP {
 			m.MsgStatus = NOOP
 		}
 
-		// Movecast sync: sync our leaders freeze set to ours safely
-		if payload.Grp == p.GroupID {
+		// Movecast Sync the leaders freeze set with ours.
+		if p.Network.MovecastEnabled && payload.Grp == p.GroupID {
 			p.FreezedObjects = make(map[string]FrozenObject)
 			for obj, frozen := range payload.Freezed {
 				if p.LocalState[obj] != nil {
@@ -370,8 +378,10 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 			}
 		}
 		m.Phase = COMMITTED
-		p.LocalTS.Remove(m)
-		p.GlobalTS.Push(m, m.GTS)
+		if !m.Delivered {
+			p.LocalTS.Remove(m)
+			p.GlobalTS.Push(m, m.GTS)
+		}
 	}
 
 	// Safety check barrier for delivery
@@ -383,7 +393,13 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 			break
 		}
 
-		if iMsg.Phase == COMMITTED && !iMsg.Delivered {
+		if iMsg.Phase == COMMITTED {
+			if iMsg.Delivered {
+				p.GlobalTS.Pop()
+				tryNext = true
+				continue
+			}
+
 			jMsg := p.LocalTS.Peek()
 			if jMsg != nil && jMsg.LTS[p.GroupID].Less(iMsg.GTS) && jMsg.Phase != COMMITTED {
 				break // GTS Safety Barrier: wait for pending LTS to commit
@@ -404,10 +420,10 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 				},
 			}
 
-			// Broadcast DELIVER to replica group
+			// send to own group to replicate.
 			p.Network.SendToGroup(p.ID, deliverEnv, p.GroupID)
 
-			// Send client responses for coordinator group
+			// the coordinator (first group) send responses to the client.
 			if iMsg.Msg.DestGroups[0] == p.GroupID {
 				if iMsg.MsgStatus == NOOP {
 					errorEnv := Envelope{
@@ -421,7 +437,7 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 					p.Network.SendToClient(p.ID, errorEnv, iMsg.Msg.MID.ID)
 				} else {
 					if iMsg.Msg.IsMigrate {
-						// Handled purely sequentially in handleDeliver
+						// migrate messages are internal, so the client should never know about them.
 					} else {
 						p.Network.SendToClient(p.ID, deliverEnv, iMsg.Msg.MID.ID)
 					}
@@ -434,6 +450,7 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 }
 
 func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
+	// these checks are useless as we assume no crashes, but for correctness we keep them.
 	if (p.Status == FOLLOWER || p.Status == LEADER) &&
 		p.Ballot.Equal(cmd.Ballot) {
 
@@ -459,13 +476,19 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 
 		m.Delivered = true
 
+		// part below is only important for movecast.
+		if !p.Network.MovecastEnabled {
+			return
+		}
+
 		// this is the trigger for migration in the pseudocode.
 		// it is placed here rather than in a separate goroutine as
 		// logically, the condition can only trigger if some object has been delivered.
 		// so instead of some background goroutine polling, we check it after every delivery
 		// this might not be the best design choice, but for now for simulation purposes its fine.
+		// we make them run in the background.
 		for _, obj := range m.Msg.Objects {
-			p.migrationCheck(obj)
+			go p.migrationCheck(obj)
 		}
 
 		if m.MsgStatus == NOOP {
@@ -538,7 +561,7 @@ func (p *Process) migrationCheck(obj string) {
 }
 
 func (p *Process) arePrecedingMessagesDelivered(obj string, freezeTime uint32) bool {
-	for _, m := range p.Messages { // this is bad, as it currently checks all messages ever in the history. this must be optimized at some point.
+	for _, m := range p.Messages { // todo this is bad, as it currently checks all messages ever in the history. this must be optimized at some point.
 
 		touches := false
 		for _, o := range m.Msg.Objects {
@@ -570,7 +593,7 @@ func (p *Process) applyMigration(msg Message) {
 		delete(p.LocalState, msg.MigrateObj)
 		// Remove from freezed objects (unfreeze!)
 		delete(p.FreezedObjects, msg.MigrateObj)
-		// Remove alignment vector entry (pseudocode line 188)
+		// Remove alignment vector entry since we no longer have any physical presence of this object (it is now fully migrated and remote)
 		delete(p.AlignmentVector, msg.MigrateObj)
 		if p.Network.Verbose {
 			fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically deleted object %s. Object is now UNFROZEN.\n", p.ID, p.GroupID, msg.MigrateObj)
@@ -579,9 +602,10 @@ func (p *Process) applyMigration(msg Message) {
 
 	if p.GroupID == msg.DstGroup {
 		p.LocalState[msg.MigrateObj] = msg.MigrateData
-		// Initialize fresh alignment vector (pseudocode line 193)
+		// Initialize fresh alignment vector
 		p.AlignmentVector[msg.MigrateObj] = make(map[int32]int)
 		if p.Status == LEADER {
+			// this is to track metrics.
 			p.Network.IncrementMigrationCount()
 		}
 		if p.Network.Verbose {
@@ -591,7 +615,6 @@ func (p *Process) applyMigration(msg Message) {
 }
 
 // updateSchedulerState updates alignment vectors and load tracking after a normal transaction delivery.
-// Maps to pseudocode lines 165-180.
 func (p *Process) updateSchedulerState(msg Message) {
 	isCrossShard := len(msg.DestGroups) > 1
 	cost := p.Network.IntraShardPenalty
@@ -603,7 +626,7 @@ func (p *Process) updateSchedulerState(msg Message) {
 	evictedCosts := p.RecentCosts.Push(cost)
 	p.CurrentLoad += cost - evictedCosts
 
-	// Pre-resolve owner groups for all objects in the transaction to avoid O(N^2) lock contention
+	// Pre-resolve owner groups
 	objOwners := make(map[string]int32, len(msg.Objects))
 	for _, o := range msg.Objects {
 		objOwners[o] = p.Network.Registry.GetOwner(o)

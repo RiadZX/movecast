@@ -35,13 +35,12 @@ type Client struct {
 	PendingTxns     map[Pair]*TxnState
 	MsgIDCounter    uint32
 	DoneChan        chan struct{}
-	Rng             *rand.Rand // Local seeded RNG for backoff jitter
 	Workload        []WorkloadTxn
 	WorkloadIndex   int
 	ReadyRetries    []Message
 }
 
-func NewClient(id int32, network *Network, outstanding int, targetSuccesses int, seed int64, workload []WorkloadTxn) *Client {
+func NewClient(id int32, network *Network, outstanding int, targetSuccesses int, workload []WorkloadTxn) *Client {
 	return &Client{
 		ID:              id,
 		Network:         network,
@@ -54,7 +53,6 @@ func NewClient(id int32, network *Network, outstanding int, targetSuccesses int,
 		PendingTxns:     make(map[Pair]*TxnState),
 		MsgIDCounter:    0,
 		DoneChan:        make(chan struct{}),
-		Rng:             rand.New(rand.NewSource(seed)),
 		Workload:        workload,
 		WorkloadIndex:   0,
 		ReadyRetries:    make([]Message, 0),
@@ -203,7 +201,7 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	if backoff > maxBackoff {
 		backoff = maxBackoff
 	}
-	jitter := c.Rng.Intn(10)
+	jitter := rand.Intn(5)
 	delay := time.Duration(backoff+jitter) * time.Millisecond
 
 	if c.Network.Verbose {
