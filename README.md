@@ -6,12 +6,12 @@
 ```
 
 ## todo
-
-- [ ] stop experimenting and focus on the code correctness and performance.
+- [ ] check intrashardpenalty usage
 - [ ] optimize the migration related aspects
+- [ ] benchmark the application to check the performance and identify bottlenecks.
+- [x] stop experimenting and focus on the code correctness and performance.
 - [x] fix objects and message creation as that seems to be a massive bottleneck now.
 - [x] optimize the creation of messages and objects.
-- [x] benchmark the application to check the performance and identify bottlenecks.
 - [x] read from the sui dataset
 - [x] add more metrics
 
