@@ -488,7 +488,7 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 		// this might not be the best design choice, but for now for simulation purposes its fine.
 		// we make them run in the background.
 		for _, obj := range m.Msg.Objects {
-			go p.migrationCheck(obj)
+			p.migrationCheck(obj)
 		}
 
 		if m.MsgStatus == NOOP {
@@ -573,7 +573,7 @@ func (p *Process) arePrecedingMessagesDelivered(obj string, freezeTime uint32) b
 
 		if touches {
 			lts := m.LTS[p.GroupID]
-			if lts.Time > 0 && lts.Time <= freezeTime {
+			if lts.Time > 0 && lts.Time < freezeTime {
 				if !m.Delivered {
 					return false
 				}
@@ -617,10 +617,11 @@ func (p *Process) applyMigration(msg Message) {
 // updateSchedulerState updates alignment vectors and load tracking after a normal transaction delivery.
 func (p *Process) updateSchedulerState(msg Message) {
 	isCrossShard := len(msg.DestGroups) > 1
-	cost := p.Network.IntraShardPenalty
+	baseCost := p.Network.IntraShardPenalty
 	if isCrossShard {
-		cost = p.Network.CrossShardPenalty
+		baseCost = p.Network.CrossShardPenalty
 	}
+	cost := baseCost * len(msg.Objects)
 
 	// Sliding window load tracking
 	evictedCosts := p.RecentCosts.Push(cost)

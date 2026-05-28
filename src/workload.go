@@ -11,7 +11,6 @@ import (
 )
 
 type WorkloadConfig struct {
-	Seed        int64
 	TotalTxns   int
 	GroupsCount int
 	SuiDataPath string

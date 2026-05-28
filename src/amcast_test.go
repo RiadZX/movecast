@@ -858,7 +858,7 @@ func TestClientMainShardLoadAwareRouting(t *testing.T) {
 	// Leader of group 2 (process 6) has load 8
 	net.processes[6].CurrentLoad = 8
 
-	client := NewClient(101, net, 1, 1, 42, nil)
+	client := NewClient(101, net, 1, nil)
 
 	// Query client to resolve main shard among {0, 1, 2}
 	dests := []int32{0, 1, 2}

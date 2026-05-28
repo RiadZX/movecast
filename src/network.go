@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"math/rand"
 	"sync"
 	"time"
 )
@@ -12,7 +11,6 @@ type Network struct {
 	processes         []*Process
 	groups            []Group // Group ID -> Group details
 	Client            *Client
-	MockFailureProb   float64
 	IntraGroupLatency time.Duration
 	InterGroupLatency time.Duration
 	Registry          *ObjectRegistry
@@ -31,7 +29,6 @@ func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Ne
 		processes:         make([]*Process, clusterSize),
 		groups:            make([]Group, groupsCount),
 		Client:            nil,
-		MockFailureProb:   0.0,
 		IntraGroupLatency: 0,
 		InterGroupLatency: 0,
 		Registry:          NewObjectRegistry(),
@@ -127,15 +124,6 @@ func (n *Network) SetWindowSize(size int) {
 			proc.RecentAlignmentsCap = size
 		}
 	}
-}
-
-func (n *Network) ShouldMockFailure() bool {
-	if n.MockFailureProb == 0.0 {
-		return false
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return rand.Float64() < n.MockFailureProb
 }
 
 func (n *Network) GroupsCount() uint32 {

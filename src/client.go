@@ -8,26 +8,14 @@ import (
 )
 
 type TxnState struct {
-	Msg        Message
-	Retries    int
-	IsSleeping bool
-}
-
-func (c *Client) ActivePendingCount() int {
-	count := 0
-	for _, state := range c.PendingTxns {
-		if !state.IsSleeping {
-			count++
-		}
-	}
-	return count
+	Msg     Message
+	Retries int
 }
 
 type Client struct {
 	ID              int32
 	Network         *Network
 	Inbox           chan Envelope
-	Outstanding     int
 	TargetSuccesses int
 	SuccessCount    int
 	ErrorCount      int
@@ -37,15 +25,14 @@ type Client struct {
 	DoneChan        chan struct{}
 	Workload        []WorkloadTxn
 	WorkloadIndex   int
-	ReadyRetries    []Message
+	RateTPS         float64
 }
 
-func NewClient(id int32, network *Network, outstanding int, targetSuccesses int, workload []WorkloadTxn) *Client {
+func NewClient(id int32, network *Network, targetSuccesses int, workload []WorkloadTxn) *Client {
 	return &Client{
 		ID:              id,
 		Network:         network,
 		Inbox:           make(chan Envelope, 10000),
-		Outstanding:     outstanding,
 		TargetSuccesses: targetSuccesses,
 		SuccessCount:    0,
 		ErrorCount:      0,
@@ -55,7 +42,7 @@ func NewClient(id int32, network *Network, outstanding int, targetSuccesses int,
 		DoneChan:        make(chan struct{}),
 		Workload:        workload,
 		WorkloadIndex:   0,
-		ReadyRetries:    make([]Message, 0),
+		RateTPS:         0,
 	}
 }
 
@@ -63,8 +50,11 @@ func (c *Client) Start() {
 	// Register with network
 	c.Network.RegisterClient(c)
 
-	// Send initial pipeline
-	c.Replenish()
+	if c.RateTPS > 0 {
+		go c.startRateLimiter()
+	} else {
+		c.SendNewMessage()
+	}
 
 	// Actor loop
 	for env := range c.Inbox {
@@ -72,6 +62,23 @@ func (c *Client) Start() {
 		if c.SuccessCount >= c.TargetSuccesses && len(c.PendingTxns) == 0 {
 			close(c.DoneChan)
 			break
+		}
+	}
+}
+
+func (c *Client) startRateLimiter() {
+	interval := time.Duration(float64(time.Second) / c.RateTPS)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			c.Inbox <- Envelope{
+				CmdType: SEND_NEW,
+			}
+		case <-c.DoneChan:
+			return
 		}
 	}
 }
@@ -84,8 +91,18 @@ func (c *Client) Dispatch(env Envelope) {
 		c.HandleClientError(env.ClientError)
 	case RETRY:
 		msg := env.Multicast
-		c.ReadyRetries = append(c.ReadyRetries, msg)
-		c.Replenish()
+		// Resolve the destination groups and main shard at the exact moment of retrying (just-in-time)
+		dests := c.resolveDestGroups(msg.Objects)
+		msg.DestGroups = dests
+		msg.PreferredShard = c.selectMainShard(dests)
+
+		if state, exists := c.PendingTxns[msg.MID]; exists {
+			state.Msg = msg
+		}
+
+		c.Network.Multicast(-1, msg)
+	case SEND_NEW:
+		c.SendNewMessage()
 	default:
 		// Unknown client envelope, ignore
 	}
@@ -100,8 +117,10 @@ func (c *Client) HandleDeliver(payload DeliverPayload) {
 	delete(c.PendingTxns, payload.MID)
 	c.SuccessCount++
 
-	// Replenish the pipeline immediately upon delivery to maintain maximum concurrency
-	c.Replenish()
+	// Sequential pipeline: propose the next workload transaction immediately
+	if c.RateTPS <= 0 {
+		c.SendNewMessage()
+	}
 }
 
 // resolveDestGroups queries the registry to resolve and sort the active owning shards of a set of objects
@@ -144,11 +163,10 @@ func (c *Client) selectMainShard(dests []int32) int32 {
 }
 
 // trackPendingTxn records the transaction state in c.PendingTxns
-func (c *Client) trackPendingTxn(mid Pair, msg Message, retries int, isSleeping bool) {
+func (c *Client) trackPendingTxn(mid Pair, msg Message, retries int) {
 	c.PendingTxns[mid] = &TxnState{
-		Msg:        msg,
-		Retries:    retries,
-		IsSleeping: isSleeping,
+		Msg:     msg,
+		Retries: retries,
 	}
 }
 
@@ -181,11 +199,8 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 		Value:      state.Msg.Value,
 	}
 
-	// Track the retried transaction as SLEEPING initially to free up the pipeline slot
-	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1, true)
-
-	// Immediately replenish the slot that was freed up by tracking this as sleeping!
-	c.Replenish()
+	// Track the retried transaction. It blocks new workload proposals until the retry wakes up and completes!
+	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1)
 
 	// Dynamically scale backoff base to match expected migration time (approx 3 * InterGroupLatency)
 	baseBackoff := int(c.Network.InterGroupLatency/time.Millisecond) * 3
@@ -216,65 +231,39 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	})
 }
 
-// Replenish dispatches ready retries or new workload transactions to fill active pipeline slots up to c.Outstanding
-func (c *Client) Replenish() {
-	for c.ActivePendingCount() < c.Outstanding {
-		// 1. Prioritize retries that are ready to run
-		if len(c.ReadyRetries) > 0 {
-			msg := c.ReadyRetries[0]
-			c.ReadyRetries = c.ReadyRetries[1:]
+// SendNewMessage proposes the next workload transaction to be executed sequentially
+func (c *Client) SendNewMessage() {
+	if c.SuccessCount < c.TargetSuccesses {
+		if c.WorkloadIndex >= len(c.Workload) {
+			return
+		}
+		txnIndex := c.WorkloadIndex
+		c.WorkloadIndex++
 
-			// Resolve the destination groups and main shard at the exact moment of sending/retrying
-			dests := c.resolveDestGroups(msg.Objects)
-			msg.DestGroups = dests
-			msg.PreferredShard = c.selectMainShard(dests)
-
-			// Update tracked pending txn so that they are consistent and marked as active
-			if state, exists := c.PendingTxns[msg.MID]; exists {
-				state.Msg = msg
-				state.IsSleeping = false // Woken up! Active in flight again!
-			}
-
-			c.Network.Multicast(-1, msg)
-			continue
+		c.MsgIDCounter++
+		mid := Pair{
+			Time: c.MsgIDCounter,
+			ID:   c.ID,
 		}
 
-		// 2. Otherwise send a new workload transaction if we haven't hit the target successes yet
-		if c.ActivePendingCount()+c.SuccessCount < c.TargetSuccesses {
-			if c.WorkloadIndex >= len(c.Workload) {
-				break
-			}
-			txnIndex := c.WorkloadIndex
-			c.WorkloadIndex++
+		workloadTxn := c.Workload[txnIndex]
+		objects := workloadTxn.Objects
 
-			c.MsgIDCounter++
-			mid := Pair{
-				Time: c.MsgIDCounter,
-				ID:   c.ID,
-			}
+		dests := c.resolveDestGroups(objects)
+		mainShard := c.selectMainShard(dests)
 
-			workloadTxn := c.Workload[txnIndex]
-			objects := workloadTxn.Objects
-
-			dests := c.resolveDestGroups(objects)
-			mainShard := c.selectMainShard(dests)
-
-			payloadVal := fmt.Sprintf("Txn_%d: SUI transaction accessing %v", c.MsgIDCounter, objects)
-			msg := Message{
-				MID:            mid,
-				DestGroups:     dests,
-				Objects:        objects,
-				PreferredShard: mainShard,
-				Value: Payload{
-					Val: payloadVal,
-				},
-			}
-
-			c.trackPendingTxn(mid, msg, 0, false) // Mark as active (not sleeping)
-			c.Network.Multicast(-1, msg)
-		} else {
-			// No workload and no ready retries, stop replenishing
-			break
+		payloadVal := fmt.Sprintf("Txn_%d: SUI transaction accessing %v", c.MsgIDCounter, objects)
+		msg := Message{
+			MID:            mid,
+			DestGroups:     dests,
+			Objects:        objects,
+			PreferredShard: mainShard,
+			Value: Payload{
+				Val: payloadVal,
+			},
 		}
+
+		c.trackPendingTxn(mid, msg, 0)
+		c.Network.Multicast(-1, msg)
 	}
 }

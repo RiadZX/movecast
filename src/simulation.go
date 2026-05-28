@@ -12,13 +12,12 @@ type Simulation struct {
 	Workload      []WorkloadTxn
 }
 
-func NewSimulation(processesPerGroup, groupsCount int, suiDataPath string, totalTxns int, seed int64) *Simulation {
+func NewSimulation(processesPerGroup, groupsCount int, suiDataPath string, totalTxns int) *Simulation {
 	// 1. Create network with groups and process replicas (only persistent anchors generated statically)
 	net := NewNetwork(processesPerGroup, groupsCount, 0)
 
 	// 2. Instantiate WorkloadGenerator
 	wg := NewWorkloadGenerator(WorkloadConfig{
-		Seed:        seed,
 		TotalTxns:   totalTxns,
 		GroupsCount: groupsCount,
 		SuiDataPath: suiDataPath,
@@ -54,8 +53,8 @@ func NewSimulation(processesPerGroup, groupsCount int, suiDataPath string, total
 	return sim
 }
 
-func (s *Simulation) ConfigureClient(id int32, outstanding int, targetSuccesses int, seed int64) {
-	s.Client = NewClient(id, s.Network, outstanding, targetSuccesses, seed, s.Workload)
+func (s *Simulation) ConfigureClient(id int32, targetSuccesses int) {
+	s.Client = NewClient(id, s.Network, targetSuccesses, s.Workload)
 }
 
 // StartActors starts the process goroutines if they haven't been started yet
