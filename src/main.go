@@ -67,6 +67,10 @@ func main() {
 	sim.Network.IntraShardPenalty = *intraPenaltyFlag
 	sim.Network.SetWindowSize(*windowSizeFlag)
 
+	fmt.Printf("Initial Object Distribution:\n")
+	printObjectDistribution(sim.Network)
+	fmt.Printf("------------------------------------------------------\n")
+
 	fmt.Printf("Starting concurrent actor loops and real-time execution...\n")
 	startTime := time.Now()
 
@@ -89,5 +93,31 @@ func main() {
 		throughput := float64(deliveredCount) / elapsed.Seconds()
 		fmt.Printf("Throughput:       %.2f tx/sec\n", throughput)
 	}
+	fmt.Printf("\nPost-Migration Object Distribution:\n")
+	printObjectDistribution(sim.Network)
 	fmt.Printf("-------------------------\n")
+}
+
+func printObjectDistribution(net *Network) {
+	net.Registry.mu.RLock()
+	defer net.Registry.mu.RUnlock()
+
+	totalObjects := len(net.Registry.Owners)
+	if totalObjects == 0 {
+		fmt.Println("  No objects registered.")
+		return
+	}
+
+	groupCounts := make(map[int32]int)
+	for _, grp := range net.Registry.Owners {
+		groupCounts[grp]++
+	}
+
+	groupsCount := int32(net.GroupsCount())
+	for g := int32(0); g < groupsCount; g++ {
+		count := groupCounts[g]
+		percentage := (float64(count) / float64(totalObjects)) * 100
+		fmt.Printf("  Group %d: %5d objects (%6.2f%%)\n", g, count, percentage)
+	}
+	fmt.Printf("  Total:   %5d objects\n", totalObjects)
 }

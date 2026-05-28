@@ -158,7 +158,9 @@ func (n *Network) SendToPeer(senderID int32, env Envelope, destID int32) {
 			n.processes[destID].Inbox <- env
 		})
 	} else {
+		//go func() { // wrapping this in a go prevents a deadlock that i got when >3 groups. probably because the channel was full? a solution could be to expand its size.
 		n.processes[destID].Inbox <- env
+		//}()
 	}
 }
 
