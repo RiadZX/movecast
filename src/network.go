@@ -139,9 +139,9 @@ func (n *Network) GetGroupLeader(grp int32) int32 {
 }
 
 func (n *Network) getLatency(senderID int32, destID int32) time.Duration {
-	if senderID < 0 {
-		return n.InterGroupLatency
-	}
+	if senderID < 0 || destID < 0 {
+		return 0
+	} // client communication latency = 0.
 	senderGrp := n.processes[senderID].GroupID
 	destGrp := n.processes[destID].GroupID
 	if senderGrp == destGrp {

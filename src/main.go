@@ -22,7 +22,7 @@ func main() {
 	interPenaltyFlag := flag.Int("inter_penalty", 3, "Inter-shard (cross-shard) transaction penalty cost for ShardScheduler")
 	intraPenaltyFlag := flag.Int("intra_penalty", 1, "Intra-shard transaction penalty cost for ShardScheduler")
 	windowSizeFlag := flag.Int("window_size", 100, "ShardScheduler sliding window size")
-	rateFlag := flag.Float64("rate", 0, "Constant transaction injection rate (transactions per second). 0 means sequential/blocking mode")
+	rateFlag := flag.Float64("rate", 10.0, "Constant transaction injection rate (transactions per second)")
 
 	flag.Parse()
 
@@ -53,19 +53,12 @@ func main() {
 	fmt.Printf("Inter-shard Penalty: %d\n", *interPenaltyFlag)
 	fmt.Printf("Intra-shard Penalty: %d\n", *intraPenaltyFlag)
 	fmt.Printf("Sliding Window Size: %d\n", *windowSizeFlag)
-	if *rateFlag > 0 {
-		fmt.Printf("Injection Rate:      %.2f tx/sec\n", *rateFlag)
-	} else {
-		fmt.Printf("Injection Rate:      Sequential/blocking\n")
-	}
+	fmt.Printf("Injection Rate:      %.2f tx/sec\n", *rateFlag)
 	fmt.Printf("------------------------------------------------------\n")
 
 	// Initialize trace-driven simulation using Sui dataset
 	sim := NewSimulation(*procsFlag, *groupsFlag, *suiDataFlag, *txnsFlag)
-	sim.ConfigureClient(101, *txnsFlag)
-	if sim.Client != nil {
-		sim.Client.RateTPS = *rateFlag
-	}
+	sim.ConfigureClient(101, *txnsFlag, *rateFlag)
 	sim.Network.IntraGroupLatency = time.Duration(*intraLatencyFlag) * time.Millisecond
 	sim.Network.InterGroupLatency = time.Duration(*interLatencyFlag) * time.Millisecond
 	sim.Network.MovecastEnabled = *movecastFlag

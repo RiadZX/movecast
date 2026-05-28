@@ -53,8 +53,8 @@ func NewSimulation(processesPerGroup, groupsCount int, suiDataPath string, total
 	return sim
 }
 
-func (s *Simulation) ConfigureClient(id int32, targetSuccesses int) {
-	s.Client = NewClient(id, s.Network, targetSuccesses, s.Workload)
+func (s *Simulation) ConfigureClient(id int32, targetSuccesses int, rateTPS float64) {
+	s.Client = NewClient(id, s.Network, targetSuccesses, s.Workload, rateTPS)
 }
 
 // StartActors starts the process goroutines if they haven't been started yet

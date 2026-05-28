@@ -254,6 +254,7 @@ const (
 	DELIVER
 	CLIENT_ERROR
 	RETRY
+	SEND_NEW
 )
 
 func (c CmdType) String() string {
@@ -270,6 +271,8 @@ func (c CmdType) String() string {
 		return "CLIENT_ERROR"
 	case RETRY:
 		return "RETRY"
+	case SEND_NEW:
+		return "SEND_NEW"
 	default:
 		return "UNKNOWN"
 	}

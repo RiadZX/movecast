@@ -858,7 +858,7 @@ func TestClientMainShardLoadAwareRouting(t *testing.T) {
 	// Leader of group 2 (process 6) has load 8
 	net.processes[6].CurrentLoad = 8
 
-	client := NewClient(101, net, 1, nil)
+	client := NewClient(101, net, 1, nil, 10.0)
 
 	// Query client to resolve main shard among {0, 1, 2}
 	dests := []int32{0, 1, 2}
@@ -874,5 +874,72 @@ func TestClientMainShardLoadAwareRouting(t *testing.T) {
 	mainShard2 := client.selectMainShard(dests)
 	if mainShard2 != 0 {
 		t.Errorf("Expected main shard to be 0 (tie-breaker lowest group ID), got %d", mainShard2)
+	}
+}
+
+func TestClientRateTPS(t *testing.T) {
+	// Create a network with 1 process replica per group and 1 group
+	net := NewNetwork(1, 1, 0)
+
+	// Register an object to group 0
+	net.Registry.Register("obj1", 0, NORMAL_OBJECT)
+
+	// Create workload with 3 transactions
+	workload := []WorkloadTxn{
+		{Objects: []string{"obj1"}},
+		{Objects: []string{"obj1"}},
+		{Objects: []string{"obj1"}},
+	}
+
+	// Create client with rate = 20 TPS (50ms interval)
+	client := NewClient(101, net, 3, workload, 20.0)
+
+	// Track start time
+	startTime := time.Now()
+
+	// Start the client in a goroutine
+	go client.Start()
+
+	// We expect 3 multicast envelopes to arrive at the leader's inbox (process 0)
+	var arrivalTimes []time.Duration
+	proc := net.processes[0]
+
+	for i := 0; i < 3; i++ {
+		select {
+		case env := <-proc.Inbox:
+			if env.CmdType != MULTICAST {
+				t.Fatalf("Expected MULTICAST command type, got %s", env.CmdType)
+			}
+			arrivalTimes = append(arrivalTimes, time.Since(startTime))
+		case <-time.After(250 * time.Millisecond):
+			t.Fatalf("Timeout waiting for message %d", i+1)
+		}
+	}
+
+	// Close Inbox and DoneChan to stop client actor and rate limiter cleanly
+	close(client.Inbox)
+	close(client.DoneChan)
+
+	t.Logf("Arrival times: %v", arrivalTimes)
+
+	if len(arrivalTimes) != 3 {
+		t.Fatalf("Expected exactly 3 messages, got %d", len(arrivalTimes))
+	}
+
+	// Check that the first message arrived after roughly 50ms (rate limiter interval)
+	if arrivalTimes[0] < 30*time.Millisecond || arrivalTimes[0] > 75*time.Millisecond {
+		t.Errorf("First message arrival time %v outside expected range (~50ms)", arrivalTimes[0])
+	}
+
+	// Check interval between 1st and 2nd message (should be ~50ms)
+	diff1 := arrivalTimes[1] - arrivalTimes[0]
+	if diff1 < 30*time.Millisecond || diff1 > 75*time.Millisecond {
+		t.Errorf("Interval between 1st and 2nd message %v outside expected range (~50ms)", diff1)
+	}
+
+	// Check interval between 2nd and 3rd message (should be ~50ms)
+	diff2 := arrivalTimes[2] - arrivalTimes[1]
+	if diff2 < 30*time.Millisecond || diff2 > 75*time.Millisecond {
+		t.Errorf("Interval between 2nd and 3rd message %v outside expected range (~50ms)", diff2)
 	}
 }

@@ -28,7 +28,7 @@ type Client struct {
 	RateTPS         float64
 }
 
-func NewClient(id int32, network *Network, targetSuccesses int, workload []WorkloadTxn) *Client {
+func NewClient(id int32, network *Network, targetSuccesses int, workload []WorkloadTxn, rateTPS float64) *Client {
 	return &Client{
 		ID:              id,
 		Network:         network,
@@ -42,7 +42,7 @@ func NewClient(id int32, network *Network, targetSuccesses int, workload []Workl
 		DoneChan:        make(chan struct{}),
 		Workload:        workload,
 		WorkloadIndex:   0,
-		RateTPS:         0,
+		RateTPS:         rateTPS,
 	}
 }
 
@@ -50,11 +50,7 @@ func (c *Client) Start() {
 	// Register with network
 	c.Network.RegisterClient(c)
 
-	if c.RateTPS > 0 {
-		go c.startRateLimiter()
-	} else {
-		c.SendNewMessage()
-	}
+	go c.startRateLimiter()
 
 	// Actor loop
 	for env := range c.Inbox {
@@ -116,11 +112,6 @@ func (c *Client) HandleDeliver(payload DeliverPayload) {
 
 	delete(c.PendingTxns, payload.MID)
 	c.SuccessCount++
-
-	// Sequential pipeline: propose the next workload transaction immediately
-	if c.RateTPS <= 0 {
-		c.SendNewMessage()
-	}
 }
 
 // resolveDestGroups queries the registry to resolve and sort the active owning shards of a set of objects
