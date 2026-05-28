@@ -502,7 +502,7 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 			return
 		}
 
-		// the application layer, which is on top of this, is responsible for handling
+		// todo the application layer, which is on top of this, is responsible for handling
 		// stale object routing  which could cause another shard to commit successfully
 		// while this shard committed a message , but the object is not here anymore.
 		// and then the application might have to do some kind of repair or rollback.
@@ -550,7 +550,7 @@ func (p *Process) migrationCheck(obj string) {
 		return
 	}
 
-	// "if all messages related to obj with LocalTS <= freeze_time are Delivered:"
+	// "if all messages related to obj with LocalTS < freeze_time are Delivered:"
 	if p.arePrecedingMessagesDelivered(obj, frozen.FreezeTime) {
 		physicalRecord := p.LocalState[obj]
 		if physicalRecord == nil {
