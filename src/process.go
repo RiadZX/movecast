@@ -502,6 +502,11 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 			return
 		}
 
+		// the application layer, which is on top of this, is responsible for handling
+		// stale object routing  which could cause another shard to commit successfully
+		// while this shard committed a message , but the object is not here anymore.
+		// and then the application might have to do some kind of repair or rollback.
+
 		// this is the trigger for migration in the pseudocode.
 		// it is placed here rather than in a separate goroutine as
 		// logically, the condition can only trigger if some object has been delivered.
