@@ -52,6 +52,8 @@ type Process struct {
 	RecentAlignmentsHead int
 	RecentAlignmentsSize int
 	RecentAlignmentsCap  int
+
+	DeliveredMessages map[Pair]bool
 }
 
 func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network) *Process {
@@ -76,6 +78,7 @@ func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network)
 		RecentAlignmentsHead: 0,
 		RecentAlignmentsSize: 0,
 		RecentAlignmentsCap:  network.WindowSize,
+		DeliveredMessages:    make(map[Pair]bool),
 	}
 }
 
@@ -145,6 +148,10 @@ func (p *Process) Dispatch(env Envelope) {
 
 func (p *Process) handleMulticast(senderID int32, msg Message) {
 	if p.Status != LEADER {
+		return
+	}
+
+	if p.DeliveredMessages[msg.MID] {
 		return
 	}
 
@@ -224,6 +231,10 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 }
 
 func (p *Process) handleAccept(senderID int32, payload AcceptPayload) {
+	if p.DeliveredMessages[payload.MID] {
+		return
+	}
+
 	m, exists := p.Messages[payload.MID]
 	if !exists {
 		m = NewAmcastMsg(p.Network.GroupsCount(), payload.Msg)
@@ -327,6 +338,10 @@ func (p *Process) resetAcceptAckCounters(m *AmcastMsg) {
 
 func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 	if p.Status != LEADER {
+		return
+	}
+
+	if p.DeliveredMessages[cmd.MID] {
 		return
 	}
 
@@ -454,10 +469,16 @@ func (p *Process) handleDeliver(senderID int32, cmd DeliverPayload) {
 	if (p.Status == FOLLOWER || p.Status == LEADER) &&
 		p.Ballot.Equal(cmd.Ballot) {
 
+		if p.DeliveredMessages[cmd.MID] {
+			return
+		}
+
 		m, exists := p.Messages[cmd.MID]
 		if !exists {
 			return
 		}
+		defer delete(p.Messages, cmd.MID) // this is an optimisation. we do not need to keep the message if we are done with it.
+		p.DeliveredMessages[cmd.MID] = true
 
 		m.Phase = COMMITTED
 		m.LTS[p.GroupID] = cmd.LTS
@@ -561,8 +582,8 @@ func (p *Process) migrationCheck(obj string) {
 }
 
 func (p *Process) arePrecedingMessagesDelivered(obj string, freezeTime uint32) bool {
-	for _, m := range p.Messages { // todo this is bad, as it currently checks all messages ever in the history. this must be optimized at some point.
-
+	// p.Messages now only contains active, undelivered in-flight messages.
+	for _, m := range p.Messages {
 		touches := false
 		for _, o := range m.Msg.Objects {
 			if o == obj {
@@ -574,12 +595,9 @@ func (p *Process) arePrecedingMessagesDelivered(obj string, freezeTime uint32) b
 		if touches {
 			lts := m.LTS[p.GroupID]
 			if lts.Time > 0 && lts.Time < freezeTime {
-				if !m.Delivered {
-					return false
-				}
+				return false
 			}
 		}
-
 	}
 	return true
 }
