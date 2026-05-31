@@ -96,6 +96,19 @@ func (c *Client) Dispatch(env Envelope) {
 			state.Msg = msg
 		}
 
+		if c.Network.Telemetry != nil {
+			isRetryVal := true
+			c.Network.Telemetry.Record(TelemetryEvent{
+				EventType:  "txn_submit",
+				TxnID:      msg.MID.String(),
+				IsRetry:    &isRetryVal,
+				Objects:    msg.Objects,
+				DestGroups: dests,
+				SrcGroup:   -1,
+				DstGroup:   -1,
+			})
+		}
+
 		c.Network.Multicast(-1, msg)
 	case SEND_NEW:
 		c.SendNewMessage()
@@ -105,9 +118,20 @@ func (c *Client) Dispatch(env Envelope) {
 }
 
 func (c *Client) HandleDeliver(payload DeliverPayload) {
-	_, exists := c.PendingTxns[payload.MID]
+	state, exists := c.PendingTxns[payload.MID]
 	if !exists {
 		return
+	}
+
+	if c.Network.Telemetry != nil {
+		c.Network.Telemetry.Record(TelemetryEvent{
+			EventType:  "txn_deliver",
+			TxnID:      payload.MID.String(),
+			Objects:    state.Msg.Objects,
+			DestGroups: state.Msg.DestGroups,
+			SrcGroup:   -1,
+			DstGroup:   -1,
+		})
 	}
 
 	delete(c.PendingTxns, payload.MID)
@@ -165,6 +189,18 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	state, exists := c.PendingTxns[payload.MID]
 	if !exists {
 		return
+	}
+
+	if c.Network.Telemetry != nil {
+		c.Network.Telemetry.Record(TelemetryEvent{
+			EventType:  "txn_error",
+			TxnID:      payload.MID.String(),
+			Reason:     payload.Reason,
+			Objects:    state.Msg.Objects,
+			DestGroups: state.Msg.DestGroups,
+			SrcGroup:   -1,
+			DstGroup:   -1,
+		})
 	}
 
 	// Transaction failed due to frozen state/migration. Trigger retry!
@@ -255,6 +291,18 @@ func (c *Client) SendNewMessage() {
 		}
 
 		c.trackPendingTxn(mid, msg, 0)
+		if c.Network.Telemetry != nil {
+			isRetryVal := false
+			c.Network.Telemetry.Record(TelemetryEvent{
+				EventType:  "txn_submit",
+				TxnID:      mid.String(),
+				IsRetry:    &isRetryVal,
+				Objects:    objects,
+				DestGroups: dests,
+				SrcGroup:   -1,
+				DstGroup:   -1,
+			})
+		}
 		c.Network.Multicast(-1, msg)
 	}
 }

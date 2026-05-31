@@ -184,6 +184,14 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 								DestShard:  destShard,
 								FreezeTime: p.Clock,
 							}
+							if p.Network.Telemetry != nil {
+								p.Network.Telemetry.Record(TelemetryEvent{
+									EventType: "migration_start",
+									ObjID:     obj,
+									SrcGroup:  p.GroupID,
+									DstGroup:  destShard,
+								})
+							}
 							if p.Network.Verbose {
 								fmt.Printf("[Process %d, Group %d] FREEZING object %s for migration to Group %d (FreezeTime: %d)\n", p.ID, p.GroupID, obj, destShard, p.Clock)
 							}
@@ -630,6 +638,14 @@ func (p *Process) applyMigration(msg Message) {
 		if p.Status == LEADER {
 			// this is to track metrics.
 			p.Network.IncrementMigrationCount()
+			if p.Network.Telemetry != nil {
+				p.Network.Telemetry.Record(TelemetryEvent{
+					EventType: "migration_complete",
+					ObjID:     msg.MigrateObj,
+					SrcGroup:  msg.SrcGroup,
+					DstGroup:  msg.DstGroup,
+				})
+			}
 		}
 		if p.Network.Verbose {
 			fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically created object %s with payload: '%s'.\n", p.ID, p.GroupID, msg.MigrateObj, msg.MigrateData.Data)

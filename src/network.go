@@ -14,12 +14,13 @@ type Network struct {
 	IntraGroupLatency time.Duration
 	InterGroupLatency time.Duration
 	Registry          *ObjectRegistry
-	MovecastEnabled   bool // When false, disables ShardScheduler/migration (pure whitebox mode)
-	Verbose           bool // When false, disables high-frequency transaction logging
-	CrossShardPenalty int  // Dynamic cost penalty for cross-shard transactions
-	IntraShardPenalty int  // Dynamic cost penalty for intra-shard transactions
-	WindowSize        int  // Dynamic ShardScheduler sliding window size
-	MigrationCount    int  // Total successful object migrations tracked
+	MovecastEnabled   bool       // When false, disables ShardScheduler/migration (pure whitebox mode)
+	Verbose           bool       // When false, disables high-frequency transaction logging
+	CrossShardPenalty int        // Dynamic cost penalty for cross-shard transactions
+	IntraShardPenalty int        // Dynamic cost penalty for intra-shard transactions
+	WindowSize        int        // Dynamic ShardScheduler sliding window size
+	MigrationCount    int        // Total successful object migrations tracked
+	Telemetry         *Telemetry // Tabular event telemetry system
 	mu                sync.Mutex
 }
 

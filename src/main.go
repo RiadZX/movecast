@@ -23,6 +23,7 @@ func main() {
 	intraPenaltyFlag := flag.Int("intra_penalty", 1, "Intra-shard transaction penalty cost for ShardScheduler")
 	windowSizeFlag := flag.Int("window_size", 100, "ShardScheduler sliding window size")
 	rateFlag := flag.Float64("rate", 10.0, "Constant transaction injection rate (transactions per second)")
+	telemetryFileFlag := flag.String("telemetry_file", "", "Path to output telemetry event log CSV file")
 
 	flag.Parse()
 
@@ -67,6 +68,12 @@ func main() {
 	sim.Network.IntraShardPenalty = *intraPenaltyFlag
 	sim.Network.SetWindowSize(*windowSizeFlag)
 
+	var tel *Telemetry
+	if *telemetryFileFlag != "" {
+		tel = NewTelemetry(*telemetryFileFlag)
+		sim.Network.Telemetry = tel
+	}
+
 	fmt.Printf("Initial Object Distribution:\n")
 	printObjectDistribution(sim.Network)
 	fmt.Printf("------------------------------------------------------\n")
@@ -96,6 +103,14 @@ func main() {
 	fmt.Printf("\nPost-Migration Object Distribution:\n")
 	printObjectDistribution(sim.Network)
 	fmt.Printf("-------------------------\n")
+
+	if tel != nil {
+		if err := tel.SaveToCSV(); err != nil {
+			fmt.Printf("Error saving telemetry: %v\n", err)
+		} else {
+			fmt.Printf("Telemetry successfully saved to %s\n", *telemetryFileFlag)
+		}
+	}
 }
 
 func printObjectDistribution(net *Network) {

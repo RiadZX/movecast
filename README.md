@@ -6,9 +6,10 @@
 ```
 
 ## todo
-- [ ] check intrashardpenalty usage
-- [ ] optimize the migration related aspects
-- [ ] benchmark the application to check the performance and identify bottlenecks.
+- [] benchmark the application to check the performance and identify bottlenecks.
+- 
+- [x] check intrashardpenalty usage
+- [x] optimize the migration related aspects
 - [x] stop experimenting and focus on the code correctness and performance.
 - [x] fix objects and message creation as that seems to be a massive bottleneck now.
 - [x] optimize the creation of messages and objects.
@@ -16,8 +17,7 @@
 - [x] add more metrics
 
 
-- [ ] add a nice visualization in the CLI using something like bubbletea or termui. 
-- [ ] make it into a networking simulation rather than in memory
+- [ ] add a nice visualization in the CLI using something like bubbletea or termui.
  
 # Editing this README
 
