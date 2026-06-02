@@ -11,17 +11,20 @@ import (
 
 // TelemetryEvent captures a rich timeline performance ticket
 type TelemetryEvent struct {
-	Timestamp  float64
-	RealTime   time.Time
-	EventType  string
-	TxnID      string
-	IsRetry    *bool // Pointer to represent nil (blank) vs true/false
-	Objects    []string
-	DestGroups []int32
-	Reason     string
-	ObjID      string
-	SrcGroup   int32 // -1 represents empty
-	DstGroup   int32 // -1 represents empty
+	Timestamp     float64
+	RealTime      time.Time
+	EventType     string
+	TxnID         string
+	RootTxnID     string // Stable logical txn id across retry attempts; blank for migration events
+	Attempt       int    // Submit/deliver attempt (0 = first try); -1 when not applicable
+	WorkloadIndex int    // Workload CSV row index; -1 when not applicable
+	IsRetry       *bool  // Pointer to represent nil (blank) vs true/false
+	Objects       []string
+	DestGroups    []int32
+	Reason        string
+	ObjID         string
+	SrcGroup      int32 // -1 represents empty
+	DstGroup      int32 // -1 represents empty
 }
 
 // Telemetry maintains thread-safe buffers for continuous memory telemetry logging
@@ -76,6 +79,9 @@ func (t *Telemetry) SaveToCSV() error {
 		"timestamp",
 		"event_type",
 		"txn_id",
+		"root_txn_id",
+		"attempt",
+		"workload_index",
 		"is_retry",
 		"objects",
 		"dest_groups",
@@ -114,10 +120,23 @@ func (t *Telemetry) SaveToCSV() error {
 			dstGroupStr = strconv.Itoa(int(event.DstGroup))
 		}
 
+		attemptStr := ""
+		if event.Attempt >= 0 {
+			attemptStr = strconv.Itoa(event.Attempt)
+		}
+
+		workloadIndexStr := ""
+		if event.WorkloadIndex >= 0 {
+			workloadIndexStr = strconv.Itoa(event.WorkloadIndex)
+		}
+
 		row := []string{
 			strconv.FormatFloat(event.Timestamp, 'f', 6, 64),
 			event.EventType,
 			event.TxnID,
+			event.RootTxnID,
+			attemptStr,
+			workloadIndexStr,
 			isRetryStr,
 			strings.Join(event.Objects, ","),
 			destGroupsStr,

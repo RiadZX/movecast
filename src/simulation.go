@@ -31,7 +31,7 @@ func NewSimulation(processesPerGroup, groupsCount int, suiDataPath string, total
 
 	fmt.Printf("[Simulation] Preloaded %d SUI transactions involving %d unique objects\n", len(txns), len(wg.HomeShards))
 
-	// 4. Distribute SUI objects dynamically based on their deterministic hashed home shards
+	//0 4. Distribute SUI objects dynamically based on their deterministic hashed home shards
 	for objID, shard := range wg.HomeShards {
 		// Register in network registry
 		net.Registry.Register(objID, shard, NORMAL_OBJECT)

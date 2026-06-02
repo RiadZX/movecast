@@ -8,8 +8,10 @@ import (
 )
 
 type TxnState struct {
-	Msg     Message
-	Retries int
+	Msg           Message
+	Retries       int
+	RootTxnID     string
+	WorkloadIndex int
 }
 
 type Client struct {
@@ -94,19 +96,7 @@ func (c *Client) Dispatch(env Envelope) {
 
 		if state, exists := c.PendingTxns[msg.MID]; exists {
 			state.Msg = msg
-		}
-
-		if c.Network.Telemetry != nil {
-			isRetryVal := true
-			c.Network.Telemetry.Record(TelemetryEvent{
-				EventType:  "txn_submit",
-				TxnID:      msg.MID.String(),
-				IsRetry:    &isRetryVal,
-				Objects:    msg.Objects,
-				DestGroups: dests,
-				SrcGroup:   -1,
-				DstGroup:   -1,
-			})
+			c.recordClientTxnEvent("txn_submit", msg.MID.String(), state, true, dests, "")
 		}
 
 		c.Network.Multicast(-1, msg)
@@ -123,16 +113,7 @@ func (c *Client) HandleDeliver(payload DeliverPayload) {
 		return
 	}
 
-	if c.Network.Telemetry != nil {
-		c.Network.Telemetry.Record(TelemetryEvent{
-			EventType:  "txn_deliver",
-			TxnID:      payload.MID.String(),
-			Objects:    state.Msg.Objects,
-			DestGroups: state.Msg.DestGroups,
-			SrcGroup:   -1,
-			DstGroup:   -1,
-		})
-	}
+	c.recordClientTxnEvent("txn_deliver", payload.MID.String(), state, false, state.Msg.DestGroups, "")
 
 	delete(c.PendingTxns, payload.MID)
 	c.SuccessCount++
@@ -178,11 +159,43 @@ func (c *Client) selectMainShard(dests []int32) int32 {
 }
 
 // trackPendingTxn records the transaction state in c.PendingTxns
-func (c *Client) trackPendingTxn(mid Pair, msg Message, retries int) {
+func (c *Client) trackPendingTxn(mid Pair, msg Message, retries int, rootTxnID string, workloadIndex int) {
 	c.PendingTxns[mid] = &TxnState{
-		Msg:     msg,
-		Retries: retries,
+		Msg:           msg,
+		Retries:       retries,
+		RootTxnID:     rootTxnID,
+		WorkloadIndex: workloadIndex,
 	}
+}
+
+func (c *Client) recordClientTxnEvent(
+	eventType string,
+	txnID string,
+	state *TxnState,
+	isRetry bool,
+	destGroups []int32,
+	reason string,
+) {
+	if c.Network.Telemetry == nil {
+		return
+	}
+	var isRetryPtr *bool
+	if eventType == "txn_submit" {
+		isRetryPtr = &isRetry
+	}
+	c.Network.Telemetry.Record(TelemetryEvent{
+		EventType:     eventType,
+		TxnID:         txnID,
+		RootTxnID:     state.RootTxnID,
+		Attempt:       state.Retries,
+		WorkloadIndex: state.WorkloadIndex,
+		IsRetry:       isRetryPtr,
+		Objects:       state.Msg.Objects,
+		DestGroups:    destGroups,
+		Reason:        reason,
+		SrcGroup:      -1,
+		DstGroup:      -1,
+	})
 }
 
 func (c *Client) HandleClientError(payload ClientErrorPayload) {
@@ -191,17 +204,7 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 		return
 	}
 
-	if c.Network.Telemetry != nil {
-		c.Network.Telemetry.Record(TelemetryEvent{
-			EventType:  "txn_error",
-			TxnID:      payload.MID.String(),
-			Reason:     payload.Reason,
-			Objects:    state.Msg.Objects,
-			DestGroups: state.Msg.DestGroups,
-			SrcGroup:   -1,
-			DstGroup:   -1,
-		})
-	}
+	c.recordClientTxnEvent("txn_error", payload.MID.String(), state, false, state.Msg.DestGroups, payload.Reason)
 
 	// Transaction failed due to frozen state/migration. Trigger retry!
 	delete(c.PendingTxns, payload.MID)
@@ -227,7 +230,7 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	}
 
 	// Track the retried transaction. It blocks new workload proposals until the retry wakes up and completes!
-	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1)
+	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1, state.RootTxnID, state.WorkloadIndex)
 
 	// Dynamically scale backoff base to match expected migration time (approx 3 * InterGroupLatency)
 	baseBackoff := int(c.Network.InterGroupLatency/time.Millisecond) * 3
@@ -290,19 +293,9 @@ func (c *Client) SendNewMessage() {
 			},
 		}
 
-		c.trackPendingTxn(mid, msg, 0)
-		if c.Network.Telemetry != nil {
-			isRetryVal := false
-			c.Network.Telemetry.Record(TelemetryEvent{
-				EventType:  "txn_submit",
-				TxnID:      mid.String(),
-				IsRetry:    &isRetryVal,
-				Objects:    objects,
-				DestGroups: dests,
-				SrcGroup:   -1,
-				DstGroup:   -1,
-			})
-		}
+		rootTxnID := mid.String()
+		c.trackPendingTxn(mid, msg, 0, rootTxnID, txnIndex)
+		c.recordClientTxnEvent("txn_submit", mid.String(), c.PendingTxns[mid], false, dests, "")
 		c.Network.Multicast(-1, msg)
 	}
 }

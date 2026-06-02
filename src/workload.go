@@ -107,11 +107,18 @@ func (wg *WorkloadGenerator) Generate() ([]WorkloadTxn, error) {
 			if !seen[o] {
 				seen[o] = true
 				txnObjects = append(txnObjects, o)
+			}
+		}
 
-				// Stably record home shard
-				if _, exists := wg.HomeShards[o]; !exists {
-					wg.HomeShards[o] = GetHomeShard(o, wg.Config.GroupsCount)
-				}
+		// for practical reasons, and a small dataset we limit the amount of objects per tx so we can see the stable come to a stable point quickly.
+		if len(txnObjects) > 4 {
+			txnObjects = txnObjects[:4]
+		}
+
+		for _, o := range txnObjects {
+			// Stably record home shard
+			if _, exists := wg.HomeShards[o]; !exists {
+				wg.HomeShards[o] = GetHomeShard(o, wg.Config.GroupsCount)
 			}
 		}
 
