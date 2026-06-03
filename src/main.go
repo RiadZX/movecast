@@ -81,7 +81,6 @@ func main() {
 	fmt.Printf("Starting concurrent actor loops and real-time execution...\n")
 	startTime := time.Now()
 
-	// Run starts actors and blocks until client completes target successes
 	deliveredCount := sim.Run()
 
 	elapsed := time.Since(startTime)
@@ -91,6 +90,10 @@ func main() {
 	fmt.Printf("Successful Txns:  %d / %d transactions\n", deliveredCount, *txnsFlag)
 	if sim.Client != nil {
 		fmt.Printf("Total Retries:    %d\n", sim.Client.RetryCount)
+		if sim.Client.CompletedCount > 0 {
+			avgLatency := sim.Client.TotalLatency / time.Duration(sim.Client.CompletedCount)
+			fmt.Printf("Average Latency:  %v\n", avgLatency)
+		}
 	}
 	if *movecastFlag {
 		fmt.Printf("Total Migrations: %d\n", sim.Network.GetMigrationCount())

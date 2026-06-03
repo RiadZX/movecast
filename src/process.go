@@ -169,6 +169,8 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 		m.Phase = PROPOSED
 
 		hasFrozenObj := false
+		var frozenObj string
+		var freezeTime uint32
 
 		// Movecast Addition: Determine if objects should be frozen
 		destShard := p.MainShard(msg)
@@ -177,7 +179,11 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 				physicalRecord := p.LocalState[obj]
 				// Only freeze objects we physically own, that are normal objects, and are not already frozen
 				if physicalRecord != nil && physicalRecord.Type == NORMAL_OBJECT {
-					if _, alreadyFrozen := p.FreezedObjects[obj]; !alreadyFrozen {
+					if alreadyFrozen, exists := p.FreezedObjects[obj]; exists {
+						hasFrozenObj = true
+						frozenObj = obj
+						freezeTime = alreadyFrozen.FreezeTime
+					} else {
 						if p.ShouldMigrate(obj, destShard) {
 							p.FreezedObjects[obj] = FrozenObject{
 								ObjectID:   obj,
@@ -196,6 +202,10 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 								fmt.Printf("[Process %d, Group %d] FREEZING object %s for migration to Group %d (FreezeTime: %d)\n", p.ID, p.GroupID, obj, destShard, p.Clock)
 							}
 							hasFrozenObj = true
+							frozenObj = obj
+							freezeTime = p.Clock
+
+							break // limit to freezing 1 object per message.
 						}
 					}
 				}
@@ -205,8 +215,10 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 		// Movecast Addition: Convert to NOOP if touching any currently frozen object
 		if !hasFrozenObj {
 			for _, obj := range msg.Objects {
-				if _, exists := p.FreezedObjects[obj]; exists {
+				if alreadyFrozen, exists := p.FreezedObjects[obj]; exists {
 					hasFrozenObj = true
+					frozenObj = obj
+					freezeTime = alreadyFrozen.FreezeTime
 					break
 				}
 			}
@@ -214,8 +226,10 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 
 		if hasFrozenObj || m.MsgStatus == NOOP {
 			m.MsgStatus = NOOP
+			m.FrozenObj = frozenObj
+			m.FreezeTime = freezeTime
 			if p.Network.Verbose {
-				fmt.Printf("[Process %d, Group %d] NOOP CONVERSION: Transaction %v converted to NOOP due to frozen objects or existing NOOP state.\n", p.ID, p.GroupID, msg.MID)
+				fmt.Printf("[Process %d, Group %d] NOOP CONVERSION: Transaction %v converted to NOOP due to frozen object %s (FreezeTime: %d).\n", p.ID, p.GroupID, msg.MID, frozenObj, freezeTime)
 			}
 		} else {
 			m.MsgStatus = NORMAL
@@ -226,13 +240,15 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 		SenderID: p.ID,
 		CmdType:  ACCEPT,
 		Accept: AcceptPayload{
-			MID:       msg.MID,
-			Grp:       p.GroupID,
-			Ballot:    p.Ballot,
-			LTS:       m.LTS[p.GroupID],
-			Msg:       msg,
-			MsgStatus: m.MsgStatus,
-			Freezed:   maps.Clone(p.FreezedObjects),
+			MID:        msg.MID,
+			Grp:        p.GroupID,
+			Ballot:     p.Ballot,
+			LTS:        m.LTS[p.GroupID],
+			Msg:        msg,
+			MsgStatus:  m.MsgStatus,
+			Freezed:    maps.Clone(p.FreezedObjects),
+			FrozenObj:  m.FrozenObj,
+			FreezeTime: m.FreezeTime,
 		},
 	}
 	p.Network.SendToDestGroups(p.ID, acceptEnv, msg.DestGroups) // send to every process in every dest group
@@ -280,10 +296,12 @@ func (p *Process) handleAccept(senderID int32, payload AcceptPayload) {
 		// as it doesnt ever set it back to normal if it has been set to NOOP.
 		if p.Network.MovecastEnabled && payload.MsgStatus == NOOP {
 			m.MsgStatus = NOOP
+			m.FrozenObj = payload.FrozenObj
+			m.FreezeTime = payload.FreezeTime
 		}
 
 		// Movecast Sync the leaders freeze set with ours.
-		if p.Network.MovecastEnabled && payload.Grp == p.GroupID {
+		if p.Network.MovecastEnabled && payload.Grp == p.GroupID && p.Status != LEADER {
 			p.FreezedObjects = make(map[string]FrozenObject)
 			for obj, frozen := range payload.Freezed {
 				if p.LocalState[obj] != nil {
@@ -317,11 +335,13 @@ func (p *Process) handleAccept(senderID int32, payload AcceptPayload) {
 			SenderID: p.ID,
 			CmdType:  ACCEPT_ACK,
 			AcceptAck: AcceptAckPayload{
-				MID:       payload.MID,
-				Grp:       p.GroupID,
-				Ballot:    ballots,
-				GTS:       m.GTS,
-				MsgStatus: m.MsgStatus,
+				MID:        payload.MID,
+				Grp:        p.GroupID,
+				Ballot:     ballots,
+				GTS:        m.GTS,
+				MsgStatus:  m.MsgStatus,
+				FrozenObj:  m.FrozenObj,
+				FreezeTime: m.FreezeTime,
 			},
 		}
 
@@ -393,6 +413,14 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 		return
 	}
 
+	if p.Network.MovecastEnabled && cmd.MsgStatus == NOOP {
+		m.MsgStatus = NOOP
+		if m.FrozenObj == "" {
+			m.FrozenObj = cmd.FrozenObj
+			m.FreezeTime = cmd.FreezeTime
+		}
+	}
+
 	if m.Phase < COMMITTED {
 		if m.Phase < ACCEPTED {
 			m.GTS = cmd.GTS
@@ -453,8 +481,10 @@ func (p *Process) handleAcceptAck(senderID int32, cmd AcceptAckPayload) {
 						SenderID: p.ID,
 						CmdType:  CLIENT_ERROR,
 						ClientError: ClientErrorPayload{
-							MID:    iMsg.Msg.MID,
-							Reason: "NOOP message - not executing due to migration. please try when migration is done.",
+							MID:        iMsg.Msg.MID,
+							Reason:     "NOOP message - not executing due to migration. please try when migration is done.",
+							FrozenObj:  iMsg.FrozenObj,
+							FreezeTime: iMsg.FreezeTime,
 						},
 					}
 					p.Network.SendToClient(p.ID, errorEnv, iMsg.Msg.MID.ID)
@@ -580,6 +610,7 @@ func (p *Process) migrationCheck(obj string) {
 			MigrateData:    physicalRecord,
 			SrcGroup:       p.GroupID,
 			DstGroup:       frozen.DestShard,
+			FreezeTime:     frozen.FreezeTime,
 			PreferredShard: frozen.DestShard,
 			Value: Payload{
 				Val: "MIGRATE:" + obj,
@@ -597,6 +628,9 @@ func (p *Process) migrationCheck(obj string) {
 func (p *Process) arePrecedingMessagesDelivered(obj string, freezeTime uint32) bool {
 	// p.Messages now only contains active, undelivered in-flight messages.
 	for _, m := range p.Messages {
+		if m.Delivered {
+			continue
+		}
 		touches := false
 		for _, o := range m.Msg.Objects {
 			if o == obj {
@@ -646,6 +680,16 @@ func (p *Process) applyMigration(msg Message) {
 					DstGroup:  msg.DstGroup,
 				})
 			}
+			// Notify the client that migration completed!
+			mCompleteEnv := Envelope{
+				SenderID: p.ID,
+				CmdType:  MIGRATION_COMPLETE,
+				MigrationComplete: MigrationCompletePayload{
+					ObjectID:   msg.MigrateObj,
+					FreezeTime: msg.FreezeTime,
+				},
+			}
+			p.Network.SendToClient(p.ID, mCompleteEnv, -1)
 		}
 		if p.Network.Verbose {
 			fmt.Printf("[Process %d, Group %d] MIGRATION COMPLETE: Physically created object %s with payload: '%s'.\n", p.ID, p.GroupID, msg.MigrateObj, msg.MigrateData.Data)

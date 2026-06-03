@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"math/rand"
 	"sort"
 	"time"
 )
@@ -12,39 +11,51 @@ type TxnState struct {
 	Retries       int
 	RootTxnID     string
 	WorkloadIndex int
+	SubmitTime    time.Time
+}
+
+type WaitingTxn struct {
+	State      *TxnState
+	FreezeTime uint32
 }
 
 type Client struct {
-	ID              int32
-	Network         *Network
-	Inbox           chan Envelope
-	TargetSuccesses int
-	SuccessCount    int
-	ErrorCount      int
-	RetryCount      int
-	PendingTxns     map[Pair]*TxnState
-	MsgIDCounter    uint32
-	DoneChan        chan struct{}
-	Workload        []WorkloadTxn
-	WorkloadIndex   int
-	RateTPS         float64
+	ID                  int32
+	Network             *Network
+	Inbox               chan Envelope
+	TargetSuccesses     int
+	SuccessCount        int
+	ErrorCount          int
+	RetryCount          int
+	PendingTxns         map[Pair]*TxnState
+	MsgIDCounter        uint32
+	DoneChan            chan struct{}
+	Workload            []WorkloadTxn
+	WorkloadIndex       int
+	RateTPS             float64
+	CompletedFreezeTime map[string]uint32
+	WaitingTxns         map[string][]WaitingTxn
+	TotalLatency        time.Duration
+	CompletedCount      int
 }
 
 func NewClient(id int32, network *Network, targetSuccesses int, workload []WorkloadTxn, rateTPS float64) *Client {
 	return &Client{
-		ID:              id,
-		Network:         network,
-		Inbox:           make(chan Envelope, 10000),
-		TargetSuccesses: targetSuccesses,
-		SuccessCount:    0,
-		ErrorCount:      0,
-		RetryCount:      0,
-		PendingTxns:     make(map[Pair]*TxnState),
-		MsgIDCounter:    0,
-		DoneChan:        make(chan struct{}),
-		Workload:        workload,
-		WorkloadIndex:   0,
-		RateTPS:         rateTPS,
+		ID:                  id,
+		Network:             network,
+		Inbox:               make(chan Envelope, 10000),
+		TargetSuccesses:     targetSuccesses,
+		SuccessCount:        0,
+		ErrorCount:          0,
+		RetryCount:          0,
+		PendingTxns:         make(map[Pair]*TxnState),
+		MsgIDCounter:        0,
+		DoneChan:            make(chan struct{}),
+		Workload:            workload,
+		WorkloadIndex:       0,
+		RateTPS:             rateTPS,
+		CompletedFreezeTime: make(map[string]uint32),
+		WaitingTxns:         make(map[string][]WaitingTxn),
 	}
 }
 
@@ -94,6 +105,8 @@ func (c *Client) Dispatch(env Envelope) {
 		c.HandleDeliver(env.Deliver)
 	case CLIENT_ERROR:
 		c.HandleClientError(env.ClientError)
+	case MIGRATION_COMPLETE:
+		c.HandleMigrationComplete(env.MigrationComplete)
 	case RETRY:
 		msg := env.Multicast
 		// Resolve the destination groups and main shard at the exact moment of retrying (just-in-time)
@@ -121,6 +134,9 @@ func (c *Client) HandleDeliver(payload DeliverPayload) {
 	}
 
 	c.recordClientTxnEvent("txn_deliver", payload.MID.String(), state, false, state.Msg.DestGroups, "")
+
+	c.TotalLatency += time.Since(state.SubmitTime)
+	c.CompletedCount++
 
 	delete(c.PendingTxns, payload.MID)
 	c.SuccessCount++
@@ -166,12 +182,13 @@ func (c *Client) selectMainShard(dests []int32) int32 {
 }
 
 // trackPendingTxn records the transaction state in c.PendingTxns
-func (c *Client) trackPendingTxn(mid Pair, msg Message, retries int, rootTxnID string, workloadIndex int) {
+func (c *Client) trackPendingTxn(mid Pair, msg Message, retries int, rootTxnID string, workloadIndex int, submitTime time.Time) {
 	c.PendingTxns[mid] = &TxnState{
 		Msg:           msg,
 		Retries:       retries,
 		RootTxnID:     rootTxnID,
 		WorkloadIndex: workloadIndex,
+		SubmitTime:    submitTime,
 	}
 }
 
@@ -219,7 +236,8 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	c.RetryCount++
 
 	if c.Network.Verbose {
-		fmt.Printf("[Client] Transaction %v failed with CLIENT_ERROR: %s. Retrying with updated owner mapping...\n", payload.MID, payload.Reason)
+		fmt.Printf("[Client] Transaction %v failed with CLIENT_ERROR: %s (Frozen Object: %s, FreezeTime: %d). Retrying...\n",
+			payload.MID, payload.Reason, payload.FrozenObj, payload.FreezeTime)
 	}
 
 	// Re-multicast transaction with a brand new ID
@@ -237,35 +255,71 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	}
 
 	// Track the retried transaction. It blocks new workload proposals until the retry wakes up and completes!
-	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1, state.RootTxnID, state.WorkloadIndex)
+	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1, state.RootTxnID, state.WorkloadIndex, state.SubmitTime)
 
-	// Dynamically scale backoff base to match expected migration time (approx 3 * InterGroupLatency)
-	baseBackoff := int(c.Network.InterGroupLatency/time.Millisecond) * 3
-	if baseBackoff < 5 {
-		baseBackoff = 5
-	}
-
-	backoff := baseBackoff * (1 << uint(state.Retries))
-	maxBackoff := baseBackoff * 2
-	if maxBackoff < 100 {
-		maxBackoff = 100
-	}
-	if backoff > maxBackoff {
-		backoff = maxBackoff
-	}
-	jitter := rand.Intn(5)
-	delay := time.Duration(backoff+jitter) * time.Millisecond
-
-	if c.Network.Verbose {
-		fmt.Printf("[Client] Scheduling retry for transaction %v in %v (Retry attempt %d)\n", newMID, delay, state.Retries+1)
-	}
-
-	time.AfterFunc(delay, func() {
+	// Reactive Migration-Aware Retry (client-side matching of completed freeze epochs):
+	completedTime := c.CompletedFreezeTime[payload.FrozenObj]
+	if payload.FreezeTime <= completedTime {
+		if c.Network.Verbose {
+			fmt.Printf("[Client] Object %s migration completed (FreezeTime: %d <= Completed: %d). Retrying immediately.\n",
+				payload.FrozenObj, payload.FreezeTime, completedTime)
+		}
 		c.Inbox <- Envelope{
 			CmdType:   RETRY,
 			Multicast: retriedMsg,
 		}
-	})
+	} else {
+		if c.Network.Verbose {
+			fmt.Printf("[Client] Object %s migration in progress (FreezeTime: %d > Completed: %d). Queueing transaction %v.\n",
+				payload.FrozenObj, payload.FreezeTime, completedTime, newMID)
+		}
+		c.WaitingTxns[payload.FrozenObj] = append(c.WaitingTxns[payload.FrozenObj], WaitingTxn{
+			State:      c.PendingTxns[newMID],
+			FreezeTime: payload.FreezeTime,
+		})
+	}
+}
+
+func (c *Client) HandleMigrationComplete(payload MigrationCompletePayload) {
+	obj := payload.ObjectID
+	ft := payload.FreezeTime
+
+	if c.Network.Verbose {
+		fmt.Printf("[Client] Received MIGRATION_COMPLETE for object %s (FreezeTime: %d)\n", obj, ft)
+	}
+
+	if c.CompletedFreezeTime[obj] < ft {
+		c.CompletedFreezeTime[obj] = ft
+	}
+
+	// Find any transactions waiting on this object with FreezeTime <= ft
+	var stillWaiting []WaitingTxn
+	var toWake []*TxnState
+
+	for _, w := range c.WaitingTxns[obj] {
+		if w.FreezeTime <= ft {
+			toWake = append(toWake, w.State)
+		} else {
+			stillWaiting = append(stillWaiting, w)
+		}
+	}
+
+	if len(stillWaiting) == 0 {
+		delete(c.WaitingTxns, obj)
+	} else {
+		c.WaitingTxns[obj] = stillWaiting
+	}
+
+	// Wake up / retry
+	for _, state := range toWake {
+		if c.Network.Verbose {
+			fmt.Printf("[Client] Waking up and retrying transaction %v after migration of %s completed.\n", state.Msg.MID, obj)
+		}
+		c.Inbox <- Envelope{
+			CmdType:   RETRY,
+			Multicast: state.Msg,
+		}
+	}
 }
 
 // SendNewMessage proposes the next workload transaction to be executed sequentially
@@ -301,7 +355,7 @@ func (c *Client) SendNewMessage() {
 		}
 
 		rootTxnID := mid.String()
-		c.trackPendingTxn(mid, msg, 0, rootTxnID, txnIndex)
+		c.trackPendingTxn(mid, msg, 0, rootTxnID, txnIndex, time.Now())
 		c.recordClientTxnEvent("txn_submit", mid.String(), c.PendingTxns[mid], false, dests, "")
 		c.Network.Multicast(-1, msg)
 	}

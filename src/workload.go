@@ -6,7 +6,6 @@ import (
 	"hash/fnv"
 	"io"
 	"os"
-	"sort"
 	"strings"
 	"unicode"
 )
@@ -113,7 +112,7 @@ func (wg *WorkloadGenerator) Generate() ([]WorkloadTxn, error) {
 
 		// sort the txnObjects so we reduce the amount of objcets we add when trimming.
 		// this is not necessary but it helps the stable come to a stable point faster.
-		sort.Strings(txnObjects)
+		// sort.Strings(txnObjects)
 
 		// print if there is an txn with no obejects to write.
 		if len(reads) == 0 {
@@ -121,7 +120,7 @@ func (wg *WorkloadGenerator) Generate() ([]WorkloadTxn, error) {
 		}
 
 		// for practical reasons, and a small dataset we limit the amount of objects per tx so we can see the stable come to a stable point quickly.
-		objLimit := 3
+		objLimit := 5
 		if len(txnObjects) > objLimit {
 			txnObjects = txnObjects[:objLimit]
 		}

@@ -208,6 +208,7 @@ type Message struct {
 	MigrateData *DBObject // The actual physical DBObject record carried in this message
 	SrcGroup    int32     // Source group of migration
 	DstGroup    int32     // Destination group of migration
+	FreezeTime  uint32    // Freeze time clock of migration
 
 	PreferredShard int32
 }
@@ -255,6 +256,7 @@ const (
 	CLIENT_ERROR
 	RETRY
 	SEND_NEW
+	MIGRATION_COMPLETE
 )
 
 func (c CmdType) String() string {
@@ -273,6 +275,8 @@ func (c CmdType) String() string {
 		return "RETRY"
 	case SEND_NEW:
 		return "SEND_NEW"
+	case MIGRATION_COMPLETE:
+		return "MIGRATION_COMPLETE"
 	default:
 		return "UNKNOWN"
 	}
@@ -283,11 +287,17 @@ type Envelope struct {
 	SenderID int32
 	CmdType  CmdType
 
-	Multicast   Message
-	Accept      AcceptPayload
-	AcceptAck   AcceptAckPayload
-	Deliver     DeliverPayload
-	ClientError ClientErrorPayload
+	Multicast         Message
+	Accept            AcceptPayload
+	AcceptAck         AcceptAckPayload
+	Deliver           DeliverPayload
+	ClientError       ClientErrorPayload
+	MigrationComplete MigrationCompletePayload
+}
+
+type MigrationCompletePayload struct {
+	ObjectID   string
+	FreezeTime uint32
 }
 
 type AcceptPayload struct {
@@ -298,8 +308,10 @@ type AcceptPayload struct {
 	Msg    Message
 
 	// Movecast Additions:
-	MsgStatus MsgStatus
-	Freezed   map[string]FrozenObject // Frozen objects map synchronized by the leader
+	MsgStatus  MsgStatus
+	Freezed    map[string]FrozenObject // Frozen objects map synchronized by the leader
+	FrozenObj  string
+	FreezeTime uint32
 }
 
 type AcceptAckPayload struct {
@@ -309,7 +321,9 @@ type AcceptAckPayload struct {
 	GTS    Pair
 
 	// Movecast Additions:
-	MsgStatus MsgStatus
+	MsgStatus  MsgStatus
+	FrozenObj  string
+	FreezeTime uint32
 }
 
 type DeliverPayload struct {
@@ -323,8 +337,10 @@ type DeliverPayload struct {
 }
 
 type ClientErrorPayload struct {
-	MID    Pair
-	Reason string
+	MID        Pair
+	Reason     string
+	FrozenObj  string
+	FreezeTime uint32
 }
 
 // AmcastMsg tracks local consensus state of a multicast message
@@ -337,7 +353,9 @@ type AmcastMsg struct {
 	Msg       Message
 
 	// Movecast Additions:
-	MsgStatus MsgStatus
+	MsgStatus  MsgStatus
+	FrozenObj  string
+	FreezeTime uint32
 
 	// Accept counters
 	AcceptTotalCount uint32
