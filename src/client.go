@@ -37,6 +37,7 @@ type Client struct {
 	WaitingTxns         map[string][]WaitingTxn
 	TotalLatency        time.Duration
 	CompletedCount      int
+	MaxInFlight         int
 }
 
 func NewClient(id int32, network *Network, targetSuccesses int, workload []WorkloadTxn, rateTPS float64) *Client {
@@ -63,7 +64,17 @@ func (c *Client) Start() {
 	// Register with network
 	c.Network.RegisterClient(c)
 
-	go c.startRateLimiter()
+	if c.MaxInFlight > 0 {
+		limit := c.MaxInFlight
+		if limit > c.TargetSuccesses {
+			limit = c.TargetSuccesses
+		}
+		for i := 0; i < limit; i++ {
+			c.SendNewMessage()
+		}
+	} else {
+		go c.startRateLimiter()
+	}
 
 	// Actor loop
 	for env := range c.Inbox {
@@ -140,6 +151,10 @@ func (c *Client) HandleDeliver(payload DeliverPayload) {
 
 	delete(c.PendingTxns, payload.MID)
 	c.SuccessCount++
+
+	if c.MaxInFlight > 0 {
+		c.SendNewMessage()
+	}
 }
 
 // resolveDestGroups queries the registry to resolve and sort the active owning shards of a set of objects
