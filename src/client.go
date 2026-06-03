@@ -65,18 +65,25 @@ func (c *Client) Start() {
 }
 
 func (c *Client) startRateLimiter() {
-	interval := time.Duration(float64(time.Second) / c.RateTPS)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	startTime := time.Now()
+	sent := 0
 
 	for {
 		select {
-		case <-ticker.C:
-			c.Inbox <- Envelope{
-				CmdType: SEND_NEW,
-			}
 		case <-c.DoneChan:
 			return
+		default:
+			elapsed := time.Since(startTime)
+			expected := int(elapsed.Seconds() * c.RateTPS)
+			if sent < expected {
+				c.Inbox <- Envelope{
+					CmdType: SEND_NEW,
+				}
+				sent++
+			} else {
+				// Sleep briefly to yield thread and prevent 100% CPU spinning
+				time.Sleep(100 * time.Microsecond)
+			}
 		}
 	}
 }

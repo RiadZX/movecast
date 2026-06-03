@@ -186,11 +186,17 @@ func (n *Network) SendToClient(senderID int32, env Envelope, clientID int32) {
 			}
 		})
 	} else {
-		go func() {
-			if n.Client != nil {
-				n.Client.Inbox <- env
+		if n.Client != nil {
+			select {
+			case n.Client.Inbox <- env:
+				// Successfully sent without allocating a new goroutine
+			default:
+				// Fallback to async goroutine if the channel is full to prevent blocking/deadlock
+				go func() {
+					n.Client.Inbox <- env
+				}()
 			}
-		}()
+		}
 	}
 }
 

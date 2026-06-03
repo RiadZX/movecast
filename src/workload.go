@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"unicode"
 )
@@ -98,21 +99,31 @@ func (wg *WorkloadGenerator) Generate() ([]WorkloadTxn, error) {
 		}
 
 		reads := ParseObjectIDs(row[readIdx])
-		writes := ParseObjectIDs(row[writeIdx])
+		//writes := ParseObjectIDs(row[writeIdx])
 
 		// Deduplicate objects in the single transaction
 		seen := make(map[string]bool)
 		var txnObjects []string
-		for _, o := range append(reads, writes...) {
+		for _, o := range append(reads) {
 			if !seen[o] {
 				seen[o] = true
 				txnObjects = append(txnObjects, o)
 			}
 		}
 
+		// sort the txnObjects so we reduce the amount of objcets we add when trimming.
+		// this is not necessary but it helps the stable come to a stable point faster.
+		sort.Strings(txnObjects)
+
+		// print if there is an txn with no obejects to write.
+		if len(reads) == 0 {
+			fmt.Println("Warning: transaction with no written objects")
+		}
+
 		// for practical reasons, and a small dataset we limit the amount of objects per tx so we can see the stable come to a stable point quickly.
-		if len(txnObjects) > 4 {
-			txnObjects = txnObjects[:4]
+		objLimit := 3
+		if len(txnObjects) > objLimit {
+			txnObjects = txnObjects[:objLimit]
 		}
 
 		for _, o := range txnObjects {
