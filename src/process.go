@@ -204,8 +204,6 @@ func (p *Process) handleMulticast(senderID int32, msg Message) {
 							hasFrozenObj = true
 							frozenObj = obj
 							freezeTime = p.Clock
-
-							break // limit to freezing 1 object per message.
 						}
 					}
 				}

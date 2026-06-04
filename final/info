@@ -1,0 +1,73 @@
+rzaid@fedora:~/Src/movecast$ ./run_batch.py  --runs 5 --rate 500 --txns 600_000 --inter_latency 150 --intra_latency 0 --penalty 4 --window 1000 --output_dir final_REAL_OBJ7_PEN4 --max_in_flight 1000
+--- Rebuilding Go Simulator Binary ---
+Build successful: ./movecast binary updated.
+
+--- Starting Batch Run ---
+Total Runs per System: 5
+Transactions per Run:  600000
+Injection Rate:        500.0 tx/sec
+Inter-Shard Penalty:   4
+Network Latencies:     Intra: 0ms, Inter: 150ms
+Output Directory:      final_REAL_OBJ7_PEN4/
+--------------------------
+
+[1/10] Running Whitebox (Run 1/5)...
+   ↳ Complete in 278.93s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_1.csv
+[2/10] Running Movecast (Run 1/5)...
+   ↳ Complete in 293.00s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_1.csv
+[3/10] Running Whitebox (Run 2/5)...
+   ↳ Complete in 279.49s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_2.csv
+[4/10] Running Movecast (Run 2/5)...
+   ↳ Complete in 319.16s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_2.csv
+[5/10] Running Whitebox (Run 3/5)...
+   ↳ Complete in 278.95s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_3.csv
+[6/10] Running Movecast (Run 3/5)...
+   ↳ Complete in 292.40s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_3.csv
+[7/10] Running Whitebox (Run 4/5)...
+   ↳ Complete in 279.36s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_4.csv
+[8/10] Running Movecast (Run 4/5)...
+   ↳ Complete in 293.11s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_4.csv
+[9/10] Running Whitebox (Run 5/5)...
+   ↳ Complete in 278.84s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_5.csv
+[10/10] Running Movecast (Run 5/5)...
+   ↳ Complete in 294.08s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_5.csv
+
+--- Batch Execution Complete ---
+All 10 runs completed successfully in 2887.34 seconds.
+All logs saved in: /home/rzaid/Src/movecast/final_REAL_OBJ7_PEN4/rzaid@fedora:~/Src/movecast$ ./run_batch.py  --runs 5 --rate 500 --txns 600_000 --inter_latency 150 --intra_latency 0 --penalty 4 --window 1000 --output_dir final_REAL_OBJ7_PEN4 --max_in_flight 1000
+--- Rebuilding Go Simulator Binary ---
+Build successful: ./movecast binary updated.
+
+--- Starting Batch Run ---
+Total Runs per System: 5
+Transactions per Run:  600000
+Injection Rate:        500.0 tx/sec
+Inter-Shard Penalty:   4
+Network Latencies:     Intra: 0ms, Inter: 150ms
+Output Directory:      final_REAL_OBJ7_PEN4/
+--------------------------
+
+[1/10] Running Whitebox (Run 1/5)...
+   ↳ Complete in 278.93s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_1.csv
+[2/10] Running Movecast (Run 1/5)...
+   ↳ Complete in 293.00s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_1.csv
+[3/10] Running Whitebox (Run 2/5)...
+   ↳ Complete in 279.49s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_2.csv
+[4/10] Running Movecast (Run 2/5)...
+   ↳ Complete in 319.16s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_2.csv
+[5/10] Running Whitebox (Run 3/5)...
+   ↳ Complete in 278.95s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_3.csv
+[6/10] Running Movecast (Run 3/5)...
+   ↳ Complete in 292.40s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_3.csv
+[7/10] Running Whitebox (Run 4/5)...
+   ↳ Complete in 279.36s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_4.csv
+[8/10] Running Movecast (Run 4/5)...
+   ↳ Complete in 293.11s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_4.csv
+[9/10] Running Whitebox (Run 5/5)...
+   ↳ Complete in 278.84s | Saved to final_REAL_OBJ7_PEN4/run_whitebox_run_5.csv
+[10/10] Running Movecast (Run 5/5)...
+   ↳ Complete in 294.08s | Saved to final_REAL_OBJ7_PEN4/run_movecast_run_5.csv
+
+--- Batch Execution Complete ---
+All 10 runs completed successfully in 2887.34 seconds.
+All logs saved in: /home/rzaid/Src/movecast/final_REAL_OBJ7_PEN4/

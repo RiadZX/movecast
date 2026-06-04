@@ -115,12 +115,12 @@ func (wg *WorkloadGenerator) Generate() ([]WorkloadTxn, error) {
 		// sort.Strings(txnObjects)
 
 		// print if there is an txn with no obejects to write.
-		if len(reads) == 0 {
-			fmt.Println("Warning: transaction with no written objects")
-		}
+		//if len(reads) == 0 {
+		//	fmt.Println("Warning: transaction with no written objects")
+		//}
 
 		// for practical reasons, and a small dataset we limit the amount of objects per tx so we can see the stable come to a stable point quickly.
-		objLimit := 5
+		objLimit := 7
 		if len(txnObjects) > objLimit {
 			txnObjects = txnObjects[:objLimit]
 		}
