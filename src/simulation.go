@@ -12,15 +12,16 @@ type Simulation struct {
 	Workload      []WorkloadTxn
 }
 
-func NewSimulation(processesPerGroup, groupsCount int, suiDataPath string, totalTxns int) *Simulation {
+func NewSimulation(processesPerGroup, groupsCount int, suiDataPath string, totalTxns int, maxObjects int) *Simulation {
 	// 1. Create network with groups and process replicas (only persistent anchors generated statically)
-	net := NewNetwork(processesPerGroup, groupsCount, 0)
+	net := NewNetwork(processesPerGroup, groupsCount)
 
 	// 2. Instantiate WorkloadGenerator
 	wg := NewWorkloadGenerator(WorkloadConfig{
 		TotalTxns:   totalTxns,
 		GroupsCount: groupsCount,
 		SuiDataPath: suiDataPath,
+		MaxObjects:  maxObjects,
 	})
 
 	// 3. Pre-load real-world Sui transactions trace

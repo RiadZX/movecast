@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -14,6 +15,10 @@ type WorkloadConfig struct {
 	TotalTxns   int
 	GroupsCount int
 	SuiDataPath string
+	// MaxObjects limits the number of distinct object IDs the generator
+	// will produce. If <= 0 then no limit is applied. When > 0, every
+	// object is deterministically hashed into one of MaxObjects buckets.
+	MaxObjects int
 }
 
 type WorkloadTxn struct {
@@ -88,6 +93,7 @@ func (wg *WorkloadGenerator) Generate() ([]WorkloadTxn, error) {
 	}
 
 	var txns []WorkloadTxn
+
 	for len(txns) < wg.Config.TotalTxns {
 		row, err := reader.Read()
 		if err == io.EOF {
@@ -98,42 +104,52 @@ func (wg *WorkloadGenerator) Generate() ([]WorkloadTxn, error) {
 		}
 
 		reads := ParseObjectIDs(row[readIdx])
-		//writes := ParseObjectIDs(row[writeIdx])
+		writes := ParseObjectIDs(row[writeIdx])
 
 		// Deduplicate objects in the single transaction
 		seen := make(map[string]bool)
 		var txnObjects []string
-		for _, o := range append(reads) {
+		for _, o := range append(reads, writes...) {
 			if !seen[o] {
 				seen[o] = true
 				txnObjects = append(txnObjects, o)
 			}
 		}
 
-		// sort the txnObjects so we reduce the amount of objcets we add when trimming.
-		// this is not necessary but it helps the stable come to a stable point faster.
-		// sort.Strings(txnObjects)
-
-		// print if there is an txn with no obejects to write.
-		//if len(reads) == 0 {
-		//	fmt.Println("Warning: transaction with no written objects")
-		//}
-
-		// for practical reasons, and a small dataset we limit the amount of objects per tx so we can see the stable come to a stable point quickly.
-		objLimit := 7
-		if len(txnObjects) > objLimit {
-			txnObjects = txnObjects[:objLimit]
-		}
-
 		for _, o := range txnObjects {
-			// Stably record home shard
-			if _, exists := wg.HomeShards[o]; !exists {
-				wg.HomeShards[o] = GetHomeShard(o, wg.Config.GroupsCount)
+			objID := o
+			if wg.Config.MaxObjects > 0 {
+				h := fnv.New32a()
+				h.Write([]byte(o))
+				remap := int(h.Sum32() % uint32(wg.Config.MaxObjects))
+				objID = "bucket_" + strconv.Itoa(remap)
+			}
+
+			if _, exists := wg.HomeShards[objID]; !exists {
+				wg.HomeShards[objID] = GetHomeShard(objID, wg.Config.GroupsCount)
 			}
 		}
 
 		if len(txnObjects) > 0 {
-			txns = append(txns, WorkloadTxn{Objects: txnObjects})
+			if wg.Config.MaxObjects > 0 {
+				seen2 := make(map[string]bool)
+				var mappedTxn []string
+				for _, o := range txnObjects {
+					h := fnv.New32a()
+					h.Write([]byte(o))
+					remap := int(h.Sum32() % uint32(wg.Config.MaxObjects))
+					objID := "bucket_" + strconv.Itoa(remap)
+					if !seen2[objID] {
+						seen2[objID] = true
+						mappedTxn = append(mappedTxn, objID)
+					}
+				}
+				if len(mappedTxn) > 0 {
+					txns = append(txns, WorkloadTxn{Objects: mappedTxn})
+				}
+			} else {
+				txns = append(txns, WorkloadTxn{Objects: txnObjects})
+			}
 		}
 	}
 

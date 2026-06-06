@@ -25,6 +25,7 @@ func main() {
 	rateFlag := flag.Float64("rate", 10.0, "Constant transaction injection rate (transactions per second)")
 	telemetryFileFlag := flag.String("telemetry_file", "", "Path to output telemetry event log CSV file")
 	maxInFlightFlag := flag.Int("max_in_flight", 0, "Maximum number of concurrent in-flight transactions (0 = unlimited / rate-limited)")
+	maxObjectsFlag := flag.Int("max_objects", 50000, "Maximum number of distinct object buckets to keep (0 = no limit)")
 
 	flag.Parse()
 
@@ -57,10 +58,11 @@ func main() {
 	fmt.Printf("Sliding Window Size: %d\n", *windowSizeFlag)
 	fmt.Printf("Injection Rate:      %.2f tx/sec\n", *rateFlag)
 	fmt.Printf("Max In-Flight:       %d\n", *maxInFlightFlag)
+	fmt.Printf("Max Objects:         %d\n", *maxObjectsFlag)
 	fmt.Printf("------------------------------------------------------\n")
 
 	// Initialize trace-driven simulation using Sui dataset
-	sim := NewSimulation(*procsFlag, *groupsFlag, *suiDataFlag, *txnsFlag)
+	sim := NewSimulation(*procsFlag, *groupsFlag, *suiDataFlag, *txnsFlag, *maxObjectsFlag)
 	sim.ConfigureClient(101, *txnsFlag, *rateFlag)
 	if sim.Client != nil {
 		sim.Client.MaxInFlight = *maxInFlightFlag

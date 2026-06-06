@@ -24,7 +24,7 @@ type Network struct {
 	mu                sync.Mutex
 }
 
-func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Network {
+func NewNetwork(processesPerGroup int, groupsCount int) *Network {
 	clusterSize := processesPerGroup * groupsCount
 	net := &Network{
 		processes:         make([]*Process, clusterSize),
@@ -72,26 +72,6 @@ func NewNetwork(processesPerGroup int, groupsCount int, objectsPerGroup int) *Ne
 		for _, pid := range net.groups[g].Members {
 			p := net.processes[pid]
 			p.LocalState[anchorID] = anchorObj
-		}
-	}
-
-	// Populate synthetic objects if requested (used for unit tests backward compatibility)
-	if objectsPerGroup > 0 {
-		for g := int32(0); g < int32(groupsCount); g++ {
-			var groupObjs []*DBObject
-			for o := 0; o < objectsPerGroup; o++ {
-				objID := fmt.Sprintf("g%d_obj%d", g, o)
-				obj := NewDBObject(objID, fmt.Sprintf("Initial payload %s", objID), NORMAL_OBJECT)
-				groupObjs = append(groupObjs, obj)
-				net.Registry.Register(objID, g, NORMAL_OBJECT)
-			}
-
-			for _, pid := range net.groups[g].Members {
-				p := net.processes[pid]
-				for _, obj := range groupObjs {
-					p.LocalState[obj.ID] = obj
-				}
-			}
 		}
 	}
 
