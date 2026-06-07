@@ -64,16 +64,12 @@ func (c *Client) Start() {
 	// Register with network
 	c.Network.RegisterClient(c)
 
-	if c.MaxInFlight > 0 {
-		limit := c.MaxInFlight
-		if limit > c.TargetSuccesses {
-			limit = c.TargetSuccesses
-		}
-		for i := 0; i < limit; i++ {
-			c.SendNewMessage()
-		}
-	} else {
-		go c.startRateLimiter()
+	limit := c.MaxInFlight
+	if limit > c.TargetSuccesses {
+		limit = c.TargetSuccesses
+	}
+	for i := 0; i < limit; i++ {
+		c.SendNewMessage()
 	}
 
 	// Actor loop
@@ -82,30 +78,6 @@ func (c *Client) Start() {
 		if c.SuccessCount >= c.TargetSuccesses && len(c.PendingTxns) == 0 {
 			close(c.DoneChan)
 			break
-		}
-	}
-}
-
-func (c *Client) startRateLimiter() {
-	startTime := time.Now()
-	sent := 0
-
-	for {
-		select {
-		case <-c.DoneChan:
-			return
-		default:
-			elapsed := time.Since(startTime)
-			expected := int(elapsed.Seconds() * c.RateTPS)
-			if sent < expected {
-				c.Inbox <- Envelope{
-					CmdType: SEND_NEW,
-				}
-				sent++
-			} else {
-				// Sleep briefly to yield thread and prevent 100% CPU spinning
-				time.Sleep(100 * time.Microsecond)
-			}
 		}
 	}
 }
@@ -151,10 +123,7 @@ func (c *Client) HandleDeliver(payload DeliverPayload) {
 
 	delete(c.PendingTxns, payload.MID)
 	c.SuccessCount++
-
-	if c.MaxInFlight > 0 {
-		c.SendNewMessage()
-	}
+	c.SendNewMessage()
 }
 
 // resolveDestGroups queries the registry to resolve and sort the active owning shards of a set of objects
@@ -272,7 +241,6 @@ func (c *Client) HandleClientError(payload ClientErrorPayload) {
 	// Track the retried transaction. It blocks new workload proposals until the retry wakes up and completes!
 	c.trackPendingTxn(newMID, retriedMsg, state.Retries+1, state.RootTxnID, state.WorkloadIndex, state.SubmitTime)
 
-	// Reactive Migration-Aware Retry (client-side matching of completed freeze epochs):
 	completedTime := c.CompletedFreezeTime[payload.FrozenObj]
 	if payload.FreezeTime <= completedTime {
 		if c.Network.Verbose {
