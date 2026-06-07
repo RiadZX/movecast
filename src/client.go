@@ -32,7 +32,6 @@ type Client struct {
 	DoneChan            chan struct{}
 	Workload            []WorkloadTxn
 	WorkloadIndex       int
-	RateTPS             float64
 	CompletedFreezeTime map[string]uint32
 	WaitingTxns         map[string][]WaitingTxn
 	TotalLatency        time.Duration
@@ -40,7 +39,7 @@ type Client struct {
 	MaxInFlight         int
 }
 
-func NewClient(id int32, network *Network, targetSuccesses int, workload []WorkloadTxn, rateTPS float64) *Client {
+func NewClient(id int32, network *Network, targetSuccesses int, workload []WorkloadTxn) *Client {
 	return &Client{
 		ID:                  id,
 		Network:             network,
@@ -54,7 +53,6 @@ func NewClient(id int32, network *Network, targetSuccesses int, workload []Workl
 		DoneChan:            make(chan struct{}),
 		Workload:            workload,
 		WorkloadIndex:       0,
-		RateTPS:             rateTPS,
 		CompletedFreezeTime: make(map[string]uint32),
 		WaitingTxns:         make(map[string][]WaitingTxn),
 	}

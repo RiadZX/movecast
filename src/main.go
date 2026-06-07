@@ -12,20 +12,19 @@ import (
 func main() {
 	procsFlag := flag.Int("procs", 3, "Number of processes per group")
 	groupsFlag := flag.Int("groups", 3, "Number of groups")
-	txnsFlag := flag.Int("txns", 3, "Number of multicast transactions to send")
-	intraLatencyFlag := flag.Int("intra_latency", 1, "Intra-group (within group) latency in milliseconds")
-	interLatencyFlag := flag.Int("inter_latency", 10, "Inter-group (between groups) latency in milliseconds")
+	txnsFlag := flag.Int("txns", 600000, "Number of multicast transactions to send")
+	intraLatencyFlag := flag.Int("intra_latency", 0, "Intra-group (within group) latency in milliseconds")
+	interLatencyFlag := flag.Int("inter_latency", 100, "Inter-group (between groups) latency in milliseconds")
 	movecastFlag := flag.Bool("movecast", true, "Enable Movecast ShardScheduler migrations (false = pure whitebox atomic multicast)")
 	cpuprofileFlag := flag.String("cpuprofile", "", "write cpu profile to file")
 	suiDataFlag := flag.String("sui_data", "/home/rzaid/Documents/research/data_sui_18_11/checkpoint_173448808_remapped.csv", "Path to SUI CSV transaction dataset")
 	verboseFlag := flag.Bool("verbose", true, "Enable verbose logging of transaction events and migrations")
-	interPenaltyFlag := flag.Int("inter_penalty", 3, "Inter-shard (cross-shard) transaction penalty cost for ShardScheduler")
+	interPenaltyFlag := flag.Int("inter_penalty", 2, "Inter-shard (cross-shard) transaction penalty cost for ShardScheduler")
 	intraPenaltyFlag := flag.Int("intra_penalty", 1, "Intra-shard transaction penalty cost for ShardScheduler")
-	windowSizeFlag := flag.Int("window_size", 100, "ShardScheduler sliding window size")
-	rateFlag := flag.Float64("rate", 10.0, "Constant transaction injection rate (transactions per second)")
+	windowSizeFlag := flag.Int("window_size", 100000, "ShardScheduler sliding window size")
 	telemetryFileFlag := flag.String("telemetry_file", "", "Path to output telemetry event log CSV file")
-	maxInFlightFlag := flag.Int("max_in_flight", 0, "Maximum number of concurrent in-flight transactions (0 = unlimited / rate-limited)")
-	maxObjectsFlag := flag.Int("max_objects", 50000, "Maximum number of distinct object buckets to keep (0 = no limit)")
+	maxInFlightFlag := flag.Int("max_in_flight", 500, "Maximum number of concurrent in-flight transactions (0 = unlimited / rate-limited)")
+	maxObjectsFlag := flag.Int("max_objects", 0, "Maximum number of distinct object buckets to keep (0 = no limit)")
 
 	flag.Parse()
 
@@ -56,14 +55,13 @@ func main() {
 	fmt.Printf("Inter-shard Penalty: %d\n", *interPenaltyFlag)
 	fmt.Printf("Intra-shard Penalty: %d\n", *intraPenaltyFlag)
 	fmt.Printf("Sliding Window Size: %d\n", *windowSizeFlag)
-	fmt.Printf("Injection Rate:      %.2f tx/sec\n", *rateFlag)
 	fmt.Printf("Max In-Flight:       %d\n", *maxInFlightFlag)
 	fmt.Printf("Max Objects:         %d\n", *maxObjectsFlag)
 	fmt.Printf("------------------------------------------------------\n")
 
 	// Initialize trace-driven simulation using Sui dataset
 	sim := NewSimulation(*procsFlag, *groupsFlag, *suiDataFlag, *txnsFlag, *maxObjectsFlag)
-	sim.ConfigureClient(101, *txnsFlag, *rateFlag)
+	sim.ConfigureClient(101, *txnsFlag)
 	if sim.Client != nil {
 		sim.Client.MaxInFlight = *maxInFlightFlag
 	}
