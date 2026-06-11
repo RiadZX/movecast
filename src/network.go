@@ -170,6 +170,7 @@ func (n *Network) SendToClient(senderID int32, env Envelope, clientID int32) {
 			}()
 		}
 	}
+
 }
 
 // Multicast multicasts a transaction message from a sender (either -1 for client or process ID) to leaders of destination groups

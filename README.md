@@ -1,68 +1,102 @@
-# Object sets - Riad Zaid
+# MoveCast : Multicast Protocol with Object Migration using Shard Scheduler. - Riad Zaid
 
-## commands
+This is the implementation of the simulator for WhiteBox and MoveCast atomic multicast protocols.
+
+We utilize a python script to manage the runs `run_batch.py`. This is it's usage:
 ```bash
-    go run . -procs 3 -groups 3 -txns 100 -outstanding 10 -intra_latency 2 -inter_latency 15
+usage: run_batch.py [-h] [--runs RUNS] [--txns TXNS]
+                    [--penalty PENALTY]
+                    [--intra_latency INTRA_LATENCY]
+                    [--inter_latency INTER_LATENCY]
+                    [--sui_data SUI_DATA] [--procs PROCS]
+                    [--groups GROUPS] [--window WINDOW]
+                    [--output_dir OUTPUT_DIR]
+                    [--max_in_flight MAX_IN_FLIGHT]
+                    [--max_objects MAX_OBJECTS]
+                    [--skip_whitebox]
 ```
 
-## todo
-- [] benchmark the application to check the performance and identify bottlenecks.
-- 
-- [x] check intrashardpenalty usage
-- [x] optimize the migration related aspects
-- [x] stop experimenting and focus on the code correctness and performance.
-- [x] fix objects and message creation as that seems to be a massive bottleneck now.
-- [x] optimize the creation of messages and objects.
-- [x] read from the sui dataset
-- [x] add more metrics
+The Go binary has the following flags:
+```bash
+Usage of ./movecast:
+  -cpuprofile string
+    	write cpu profile to file
+  -groups int
+    	Number of groups (default 3)
+  -inter_latency int
+    	Inter-group (between groups) latency in milliseconds (default 100)
+  -inter_penalty int
+    	Inter-shard (cross-shard) transaction penalty cost for ShardScheduler (default 2)
+  -intra_latency int
+    	Intra-group (within group) latency in milliseconds
+  -intra_penalty int
+    	Intra-shard transaction penalty cost for ShardScheduler (default 1)
+  -max_in_flight int
+    	Maximum number of concurrent in-flight transactions (0 = unlimited / rate-limited) (default 500)
+  -max_objects int
+    	Maximum number of distinct object buckets to keep (0 = no limit)
+  -movecast
+    	Enable Movecast ShardScheduler migrations (false = pure whitebox atomic multicast) (default true)
+  -procs int
+    	Number of processes per group (default 3)
+  -sui_data string
+    	Path to SUI CSV transaction dataset (default "~/data_sui_18_11/checkpoint_173448808_remapped.csv")
+  -telemetry_file string
+    	Path to output telemetry event log CSV file
+  -txns int
+    	Number of multicast transactions to send (default 600000)
+  -verbose
+    	Enable verbose logging of transaction events and migrations (default true)
+  -window_size int
+    	ShardScheduler sliding window size (default 100000)
+```
+
+You can run the go binary using:
+```bash
+  go run . # your flags
+```
+
+The implementation of White-Box is based on the original implemntation by Anatole Lefort : https://github.com/imdea-software/atomic-multicast
+
+You will need the Sui dataset to run this.
+
+## Plots
+
+The plots in the report were generated using the `/py/final.ipynb` notebook.
+
+## Commands that were used to generate the final results in the paper.
+
+### Main results
+
+```
+./run_batch.py  --runs 5 --txns 600_000 --inter_latency 50 --intra_latency 1 --penalty 2 --window 10000 --max_in_flight 500 --max_objects 50_000 --output_dir final --groups 8 --procs 3
+```
+
+### Appendix B : objects comparison
+
+```
+./run_batch.py  --runs 5 --txns 600_000 --inter_latency 50 --intra_latency 1 --penalty 2 --window 10000 --max_in_flight 500 --max_objects 5000 --output_dir final --groups 8 --procs 3
+```
+
+```
+./run_batch.py  --runs 5 --txns 600_000 --inter_latency 50 --intra_latency 1 --penalty 2 --window 10000 --max_in_flight 500 --max_objects 0 --output_dir final --groups 8 --procs 3
+```
+
+```
+./run_batch.py  --runs 5 --txns 600_000 --inter_latency 50 --intra_latency 1 --penalty 2 --window 10000 --max_in_flight 500 --max_objects 300_000 --output_dir final --groups 8 --procs 3
+```
 
 
-- [ ] add a nice visualization in the CLI using something like bubbletea or termui.
- 
-# Editing this README
+### Appendix C : shard comparison
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```
+./run_batch.py  --runs 5 --txns 600_000 --inter_latency 50 --intra_latency 1 --penalty 2 --window 10000 --max_in_flight 500 --max_objects 50_000 --output_dir final --groups 3 --procs 3
+```
 
-## Suggestions for a good README
+```
+./run_batch.py  --runs 5 --txns 600_000 --inter_latency 50 --intra_latency 1 --penalty 2 --window 10000 --max_in_flight 500 --max_objects 50_000 --output_dir final --groups 8 --procs 3
+```
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```
+./run_batch.py  --runs 5 --txns 600_000 --inter_latency 50 --intra_latency 1 --penalty 2 --window 10000 --max_in_flight 500 --max_objects 50_000 --output_dir final --groups 16 --procs 3
+```

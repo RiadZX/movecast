@@ -67,7 +67,7 @@ func NewProcess(id int32, groupID int32, status ProcessStatus, network *Network)
 		GlobalTS:             NewPriorityQueue(),
 		LocalTS:              NewPriorityQueue(),
 		Network:              network,
-		Inbox:                make(chan Envelope, 100_000), // 100k messages in buffer max
+		Inbox:                make(chan Envelope, 200_000), // 100k messages in buffer max
 		LocalState:           make(map[string]*DBObject),
 		FreezedObjects:       make(map[string]FrozenObject),
 		SentMigrateMessages:  make(map[MigrateKey]bool),

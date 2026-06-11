@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"runtime/pprof"
 	"time"
 )
@@ -117,6 +118,22 @@ func main() {
 			fmt.Printf("Error saving telemetry: %v\n", err)
 		} else {
 			fmt.Printf("Telemetry successfully saved to %s\n", *telemetryFileFlag)
+		}
+	}
+
+	// capture the heap into the same name but name_mem.prof
+	if *cpuprofileFlag != "" {
+		f, err := os.Create(*cpuprofileFlag + "_mem.prof")
+		if err != nil {
+			fmt.Printf("Error creating CPU profile: %v\n", err)
+		}
+		defer f.Close()
+
+		// Explicitly run garbage collection to get accurate up-to-date memory stats
+		runtime.GC()
+
+		if err := pprof.WriteHeapProfile(f); err != nil {
+			log.Fatal("could not write memory profile: ", err)
 		}
 	}
 }

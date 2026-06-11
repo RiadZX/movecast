@@ -43,7 +43,7 @@ func NewClient(id int32, network *Network, targetSuccesses int, workload []Workl
 	return &Client{
 		ID:                  id,
 		Network:             network,
-		Inbox:               make(chan Envelope, 10000),
+		Inbox:               make(chan Envelope, 100_000),
 		TargetSuccesses:     targetSuccesses,
 		SuccessCount:        0,
 		ErrorCount:          0,
