@@ -56,6 +56,14 @@ You can run the go binary using:
   go run . # your flags
 ```
 
+You can profile the application using the go profiler, simply specify the output file of the profile using the  -cpuprofile flag, which will also create a file to profile the memory.
+To read the data, you can use the profiler:
+
+```bash
+go tool pprof -http=:8080 cpu.prof # for the webbased profiler
+go tool pprof cpu.prof # for the terminal profiler
+```
+
 The implementation of White-Box is based on the original implemntation by Anatole Lefort : https://github.com/imdea-software/atomic-multicast
 
 You will need the Sui dataset to run this.
